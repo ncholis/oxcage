@@ -430,3 +430,209 @@ async fn sandbox_kills_command_at_timeout() {
     assert_eq!(out.exit_code, None);
     assert!(out.duration_ms < 5_000, "{out:?}");
 }
+
+async fn chat(
+    client: &reqwest::Client,
+    gw: SocketAddr,
+    key: &str,
+    text: &str,
+) -> reqwest::Response {
+    client
+        .post(format!("http://{gw}/v1/chat/completions"))
+        .header("x-oxcage-budget-key", key)
+        .json(&json!({"model": "gpt-test", "messages": [{"role": "user", "content": text}]}))
+        .send()
+        .await
+        .unwrap()
+}
+
+async fn echo_provider(name: &str) -> (ProviderConfig, Arc<Mutex<Vec<Value>>>) {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let addr = spawn(
+        Router::new()
+            .route("/v1/chat/completions", post(echo_completion))
+            .with_state(seen.clone()),
+    )
+    .await;
+    (provider(name, addr), seen)
+}
+
+#[tokio::test]
+async fn rate_limit_is_per_key_and_sets_retry_after() {
+    let dir = tempfile::tempdir().unwrap();
+    let (p, _) = echo_provider("p").await;
+    let mut cfg = config(dir.path());
+    cfg.providers = vec![p];
+    cfg.budget.max_rpm = 2;
+    let gw = spawn(router(AppState::new(cfg, false).unwrap())).await;
+    let client = reqwest::Client::new();
+
+    assert_eq!(chat(&client, gw, "a", "hi").await.status(), 200);
+    assert_eq!(chat(&client, gw, "a", "hi").await.status(), 200);
+    let limited = chat(&client, gw, "a", "hi").await;
+    assert_eq!(limited.status(), 429);
+    assert!(limited.headers().contains_key("retry-after"));
+    let body: Value = limited.json().await.unwrap();
+    assert_eq!(body["error"]["type"], "rate_limit_exceeded");
+    assert_eq!(
+        chat(&client, gw, "b", "hi").await.status(),
+        200,
+        "other keys are unaffected"
+    );
+}
+
+#[tokio::test]
+async fn usage_and_metrics_report_what_happened() {
+    let dir = tempfile::tempdir().unwrap();
+    let (p, _) = echo_provider("primary").await;
+    let mut cfg = config(dir.path());
+    cfg.providers = vec![p];
+    cfg.budget.max_usd = 5.0;
+    let gw = spawn(router(AppState::new(cfg, false).unwrap())).await;
+    let client = reqwest::Client::new();
+
+    assert_eq!(
+        chat(&client, gw, "team-a", "mail budi@example.com")
+            .await
+            .status(),
+        200
+    );
+
+    let usage: Value = client
+        .get(format!("http://{gw}/usage"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(usage["keys"]["team-a"]["tokens"], 30, "{usage}");
+    assert_eq!(usage["keys"]["team-a"]["requests"], 1);
+    assert_eq!(usage["keys"]["team-a"]["limit"]["max_usd"], 5.0);
+
+    let text = client
+        .get(format!("http://{gw}/metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    for want in [
+        "oxcage_llm_requests_total{provider=\"primary\",status=\"200\"} 1",
+        "oxcage_llm_tokens_total{budget_key=\"team-a\",direction=\"input\"} 10",
+        "oxcage_llm_tokens_total{budget_key=\"team-a\",direction=\"output\"} 20",
+        "oxcage_redactions_total{detector=",
+        "oxcage_budget_tokens_used{budget_key=\"team-a\"} 30",
+    ] {
+        assert!(text.contains(want), "missing {want:?} in:\n{text}");
+    }
+}
+
+#[tokio::test]
+async fn failing_provider_is_retried_then_skipped_by_the_breaker() {
+    let dir = tempfile::tempdir().unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let flaky_addr = spawn(
+        Router::new()
+            .route(
+                "/v1/chat/completions",
+                post(|State(n): State<Arc<AtomicUsize>>| async move {
+                    n.fetch_add(1, Ordering::SeqCst);
+                    (StatusCode::INTERNAL_SERVER_ERROR, "boom")
+                }),
+            )
+            .with_state(calls.clone()),
+    )
+    .await;
+    let (good, _) = echo_provider("good").await;
+    let mut cfg = config(dir.path());
+    cfg.providers = vec![provider("flaky", flaky_addr), good];
+    cfg.routing.fallback = vec!["flaky".into(), "good".into()];
+    cfg.routing.retries = 2;
+    cfg.routing.retry_backoff_ms = 1;
+    cfg.routing.breaker_failures = 3;
+    cfg.routing.breaker_cooldown_secs = 60;
+    let gw = spawn(router(AppState::new(cfg, false).unwrap())).await;
+    let client = reqwest::Client::new();
+
+    assert_eq!(chat(&client, gw, "k", "hi").await.status(), 200);
+    assert_eq!(calls.load(Ordering::SeqCst), 3, "1 attempt + 2 retries");
+    assert_eq!(chat(&client, gw, "k", "hi").await.status(), 200);
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        3,
+        "open circuit skips the provider"
+    );
+
+    let text = client
+        .get(format!("http://{gw}/metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        text.contains("oxcage_provider_circuit_open{provider=\"flaky\"} 1"),
+        "{text}"
+    );
+    assert!(
+        text.contains("oxcage_upstream_failures_total{provider=\"flaky\"} 3"),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn config_file_changes_apply_without_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let (p, _) = echo_provider("p").await;
+    let file = dir.path().join("oxcage.toml");
+    let toml = |extra: &str| {
+        format!(
+            "[[providers]]\nname = \"p\"\nkind = \"openai_compatible\"\nbase_url = \"{}\"\nmodels = [\"gpt-*\"]\n\n[budget]\nmax_rpm = 0\n{extra}",
+            p.base_url.as_deref().unwrap()
+        )
+    };
+    std::fs::write(&file, toml("")).unwrap();
+    let cfg = {
+        let mut c = Config::load(&file).unwrap();
+        c.audit.path = dir
+            .path()
+            .join("audit.jsonl")
+            .to_string_lossy()
+            .into_owned();
+        c
+    };
+    let state = AppState::new(cfg, false).unwrap();
+    oxcage_gateway::spawn_maintenance(state.clone(), Some(file.clone()), Duration::from_millis(50));
+    let gw = spawn(router(state.clone())).await;
+    let client = reqwest::Client::new();
+    for _ in 0..3 {
+        assert_eq!(chat(&client, gw, "k", "hi").await.status(), 200);
+    }
+
+    std::fs::write(
+        &file,
+        toml("# rpm lowered\n").replace("max_rpm = 0", "max_rpm = 1"),
+    )
+    .unwrap();
+    let mut limited = false;
+    for _ in 0..100 {
+        if chat(&client, gw, "k", "hi").await.status() == 429 {
+            limited = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(limited, "new max_rpm never took effect");
+
+    // A configuration that cannot be built leaves the running one in place.
+    let mut bad = Config::default();
+    bad.gateway.clients = vec![oxcage_core::config::ClientKey {
+        key_env: "OXCAGE_TEST_SURELY_UNSET_KEY".into(),
+        budget_key: "x".into(),
+    }];
+    assert!(state.reload(bad).is_err());
+    assert_eq!(chat(&client, gw, "other", "hi").await.status(), 200);
+}

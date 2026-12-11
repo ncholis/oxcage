@@ -12,9 +12,10 @@ use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
 use oxcage_core::Vault;
 use oxcage_core::budget::cost_usd;
-use oxcage_core::config::ProviderConfig;
+use oxcage_core::config::{Config, ProviderConfig};
 use serde_json::{Value, json};
 
+use crate::resilience::backoff;
 use crate::{AppState, error_response, next_request_id};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -40,17 +41,12 @@ pub async fn responses(
 }
 
 /// Providers to try, in order, each with the model name to send.
-fn candidates<'a>(
-    st: &'a AppState,
-    model: &str,
-    ep: Endpoint,
-) -> Vec<(&'a ProviderConfig, String)> {
-    let providers = &st.cfg.providers;
-    let order: Vec<&ProviderConfig> = if st.cfg.routing.fallback.is_empty() {
+fn candidates<'a>(cfg: &'a Config, model: &str, ep: Endpoint) -> Vec<(&'a ProviderConfig, String)> {
+    let providers = &cfg.providers;
+    let order: Vec<&ProviderConfig> = if cfg.routing.fallback.is_empty() {
         providers.iter().collect()
     } else {
-        st.cfg
-            .routing
+        cfg.routing
             .fallback
             .iter()
             .filter_map(|n| providers.iter().find(|p| &p.name == n))
@@ -73,14 +69,7 @@ fn candidates<'a>(
                 .map(|p| (*p, model.to_string())),
         );
     }
-    for m in st
-        .cfg
-        .routing
-        .model_fallbacks
-        .get(model)
-        .into_iter()
-        .flatten()
-    {
+    for m in cfg.routing.model_fallbacks.get(model).into_iter().flatten() {
         out.extend(
             order
                 .iter()
@@ -98,7 +87,28 @@ async fn proxy(st: Arc<AppState>, headers: HeaderMap, body: Bytes, ep: Endpoint)
         Ok(k) => k,
         Err(r) => return r,
     };
+    let live = st.live();
+    if let Err(wait) = st.limiter.check(&key, st.budget.limit(&key).max_rpm) {
+        st.metrics.add("oxcage_rate_limited_total", &[], 1.0);
+        st.audit.log(
+            "rate_limited",
+            json!({"request_id": request_id, "budget_key": key}),
+        );
+        let mut resp = error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limit_exceeded",
+            &format!(
+                "rate limit for '{key}' reached; retry in {}s",
+                wait.as_secs() + 1
+            ),
+        );
+        if let Ok(v) = HeaderValue::from_str(&(wait.as_secs() + 1).to_string()) {
+            resp.headers_mut().insert(header::RETRY_AFTER, v);
+        }
+        return resp;
+    }
     if let Err(e) = st.budget.check(&key) {
+        st.metrics.add("oxcage_budget_denied_total", &[], 1.0);
         st.audit.log(
             "budget_denied",
             json!({"request_id": request_id, "budget_key": key}),
@@ -128,14 +138,21 @@ async fn proxy(st: Arc<AppState>, headers: HeaderMap, body: Bytes, ep: Endpoint)
     };
     let stream = req["stream"].as_bool() == Some(true);
     let mut vault = Vault::default();
-    if st.cfg.redaction.enabled {
-        st.redactor.redact_json(&mut req, &mut vault);
+    if live.cfg.redaction.enabled {
+        live.redactor.redact_json(&mut req, &mut vault);
+        for (detector, n) in vault.counts() {
+            st.metrics.add(
+                "oxcage_redactions_total",
+                &[("detector", detector)],
+                *n as f64,
+            );
+        }
     }
     if stream && ep == Endpoint::Chat {
         req["stream_options"]["include_usage"] = Value::Bool(true);
     }
 
-    let routes = candidates(&st, &model, ep);
+    let routes = candidates(&live.cfg, &model, ep);
     if routes.is_empty() {
         return error_response(
             StatusCode::NOT_FOUND,
@@ -147,18 +164,58 @@ async fn proxy(st: Arc<AppState>, headers: HeaderMap, body: Bytes, ep: Endpoint)
         Endpoint::Chat => "chat/completions",
         Endpoint::Responses => "responses",
     };
-    let timeout = Duration::from_secs(st.cfg.gateway.request_timeout_secs.max(1));
+    let timeout = Duration::from_secs(live.cfg.gateway.request_timeout_secs.max(1));
+    let routing = &live.cfg.routing;
+    let cooldown = Duration::from_secs(routing.breaker_cooldown_secs);
     let mut failed: Vec<String> = Vec::new();
     let mut last: Option<(StatusCode, Bytes)> = None;
+    // Providers with an open circuit are skipped, unless that would leave none.
+    let skip_open = routes.iter().any(|(p, _)| !st.breaker.is_open(&p.name));
 
     for (provider, upstream_model) in routes {
+        if skip_open && st.breaker.is_open(&provider.name) {
+            failed.push(provider.name.clone());
+            continue;
+        }
         req["model"] = Value::String(upstream_model.clone());
         let url = format!("{}/{path}", provider.base_url().trim_end_matches('/'));
-        let mut rb = st.http.post(&url).json(&req).timeout(timeout);
-        if let Some(k) = provider.api_key() {
-            rb = rb.bearer_auth(k);
-        }
-        match rb.send().await {
+        let mut attempt = 0;
+        let sent = loop {
+            let mut rb = st.http.post(&url).json(&req).timeout(timeout);
+            if let Some(k) = provider.api_key() {
+                rb = rb.bearer_auth(k);
+            }
+            let r = rb.send().await;
+            let bad = match &r {
+                Ok(resp) => {
+                    resp.status() == StatusCode::TOO_MANY_REQUESTS
+                        || resp.status().is_server_error()
+                }
+                Err(_) => true,
+            };
+            if !bad {
+                st.breaker.success(&provider.name);
+                break r;
+            }
+            st.metrics.add(
+                "oxcage_upstream_failures_total",
+                &[("provider", &provider.name)],
+                1.0,
+            );
+            st.breaker
+                .failure(&provider.name, routing.breaker_failures, cooldown);
+            // A 429 falls through to the next provider at once; retrying it here rarely helps.
+            let transient = match &r {
+                Ok(resp) => resp.status().is_server_error(),
+                Err(_) => true,
+            };
+            if !transient || attempt >= routing.retries {
+                break r;
+            }
+            tokio::time::sleep(backoff(routing.retry_backoff_ms, attempt)).await;
+            attempt += 1;
+        };
+        match sent {
             Ok(resp)
                 if resp.status() == StatusCode::TOO_MANY_REQUESTS
                     || resp.status().is_server_error() =>
@@ -180,6 +237,7 @@ async fn proxy(st: Arc<AppState>, headers: HeaderMap, body: Bytes, ep: Endpoint)
                     fallback_from: failed,
                     redactions: serde_json::to_value(vault.counts()).unwrap_or_default(),
                     started,
+                    rehydrate_enabled: live.cfg.redaction.rehydrate_responses,
                 };
                 return relay(resp, vault, done).await;
             }
@@ -190,6 +248,11 @@ async fn proxy(st: Arc<AppState>, headers: HeaderMap, body: Bytes, ep: Endpoint)
         }
     }
 
+    st.metrics.add(
+        "oxcage_llm_requests_total",
+        &[("provider", "none"), ("status", "all_providers_failed")],
+        1.0,
+    );
     st.audit.log(
         "llm_request",
         json!({
@@ -225,6 +288,7 @@ struct Completion {
     fallback_from: Vec<String>,
     redactions: Value,
     started: Instant,
+    rehydrate_enabled: bool,
 }
 
 impl Completion {
@@ -232,6 +296,36 @@ impl Completion {
         let (input, output) = usage.unwrap_or_default();
         let usd = cost_usd(input, output, self.prices.0, self.prices.1);
         self.st.budget.record(&self.key, input + output, usd);
+        let m = &self.st.metrics;
+        let status = self.status.to_string();
+        let by_provider = [("provider", self.provider.as_str())];
+        m.add(
+            "oxcage_llm_requests_total",
+            &[("provider", &self.provider), ("status", &status)],
+            1.0,
+        );
+        m.add(
+            "oxcage_llm_request_duration_seconds_sum",
+            &by_provider,
+            self.started.elapsed().as_secs_f64(),
+        );
+        m.add(
+            "oxcage_llm_request_duration_seconds_count",
+            &by_provider,
+            1.0,
+        );
+        for (dir, n) in [("input", input), ("output", output)] {
+            m.add(
+                "oxcage_llm_tokens_total",
+                &[("budget_key", &self.key), ("direction", dir)],
+                n as f64,
+            );
+        }
+        m.add(
+            "oxcage_llm_cost_usd_total",
+            &[("budget_key", &self.key)],
+            usd,
+        );
         self.st.audit.log(
             "llm_request",
             json!({
@@ -268,7 +362,7 @@ async fn relay(resp: reqwest::Response, vault: Vault, done: Completion) -> Respo
         .unwrap_or(HeaderValue::from_static("application/json"));
     let provider = HeaderValue::from_str(&done.provider).ok();
     let request_id = HeaderValue::from_str(&done.request_id).ok();
-    let rehydrate = done.st.cfg.redaction.rehydrate_responses && !vault.is_empty();
+    let rehydrate = done.rehydrate_enabled && !vault.is_empty();
     let is_sse = content_type
         .to_str()
         .is_ok_and(|c| c.starts_with("text/event-stream"));

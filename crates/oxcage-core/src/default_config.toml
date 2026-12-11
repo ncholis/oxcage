@@ -83,6 +83,15 @@ models = ["llama*", "qwen*", "mistral*"]
 # provider that serves the model. Empty means the [[providers]] order.
 fallback = ["openai", "anthropic", "gemini", "local"]
 
+# Extra attempts on the same provider after a network error or 5xx, with
+# exponential backoff starting at retry_backoff_ms.
+retries = 1
+retry_backoff_ms = 200
+# Circuit breaker: after this many consecutive failures a provider is skipped
+# for breaker_cooldown_secs. 0 disables it.
+breaker_failures = 5
+breaker_cooldown_secs = 30
+
 # When every provider failed a model, retry with these models in order.
 [routing.model_fallbacks]
 # "gpt-4o" = ["claude-sonnet-4-5", "llama3.1"]
@@ -91,10 +100,17 @@ fallback = ["openai", "anthropic", "gemini", "local"]
 # Default limits per budget key. 0 means unlimited.
 max_tokens = 0
 max_usd = 0.0
+# Requests per minute per key. 0 means unlimited.
+max_rpm = 0
+# Reset usage at the start of each UTC "daily" or "monthly" period, or "none".
+period = "none"
+# Keep usage across restarts in this JSON file. Empty: in memory only.
+state_file = ""
 
 # [budget.keys.research]
 # max_tokens = 2000000
 # max_usd = 25.0
+# max_rpm = 60
 
 [mcp]
 # Streamable-HTTP MCP server that receives allowed tool calls.

@@ -2,35 +2,38 @@
 
 pub mod llm_proxy;
 pub mod mcp_firewall;
+pub mod metrics;
+pub mod resilience;
 
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use axum::Router;
-use axum::extract::DefaultBodyLimit;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use oxcage_core::{AuditLogger, BudgetTracker, Config, Redactor};
-use serde_json::json;
+use oxcage_core::{AuditLogger, BudgetTracker, Config, RateLimiter, Redactor};
+use serde_json::{Map, json};
 use tokio::net::TcpListener;
 
-pub struct AppState {
+use crate::metrics::{Metrics, gauge};
+use crate::resilience::Breaker;
+
+/// The part of the configuration a running gateway can swap without a restart.
+/// `gateway.listen`, `audit.path` and `budget.state_file` need a restart.
+pub struct Live {
     pub cfg: Config,
     pub redactor: Redactor,
-    pub budget: BudgetTracker,
-    pub audit: AuditLogger,
-    pub http: reqwest::Client,
-    /// Set by `oxcage up`: MCP sandbox tools run locally instead of being refused.
-    pub sandbox_tools: bool,
     clients: Vec<(String, String)>,
 }
 
-impl AppState {
-    pub fn new(cfg: Config, sandbox_tools: bool) -> Result<Arc<Self>> {
+impl Live {
+    fn build(cfg: Config) -> Result<Self> {
         let mut clients = Vec::new();
         for c in &cfg.gateway.clients {
             let key = std::env::var(&c.key_env)
@@ -39,22 +42,60 @@ impl AppState {
                 .with_context(|| format!("gateway client key env {} is not set", c.key_env))?;
             clients.push((key, c.budget_key.clone()));
         }
-        Ok(Arc::new(Self {
+        Ok(Self {
             redactor: Redactor::new(&cfg.redaction)?,
-            budget: BudgetTracker::new(cfg.budget.clone()),
-            audit: AuditLogger::open(&cfg.audit.path)?,
+            clients,
+            cfg,
+        })
+    }
+}
+
+pub struct AppState {
+    live: RwLock<Arc<Live>>,
+    pub budget: BudgetTracker,
+    pub limiter: RateLimiter,
+    pub breaker: Breaker,
+    pub metrics: Metrics,
+    pub audit: AuditLogger,
+    pub http: reqwest::Client,
+    /// Set by `oxcage up`: MCP sandbox tools run locally instead of being refused.
+    pub sandbox_tools: bool,
+}
+
+impl AppState {
+    pub fn new(cfg: Config, sandbox_tools: bool) -> Result<Arc<Self>> {
+        let live = Live::build(cfg)?;
+        Ok(Arc::new(Self {
+            budget: BudgetTracker::open(live.cfg.budget.clone())?,
+            audit: AuditLogger::open(&live.cfg.audit.path)?,
             http: reqwest::Client::builder()
                 .connect_timeout(Duration::from_secs(10))
                 .build()?,
+            limiter: RateLimiter::default(),
+            breaker: Breaker::default(),
+            metrics: Metrics::default(),
             sandbox_tools,
-            clients,
-            cfg,
+            live: RwLock::new(Arc::new(live)),
         }))
+    }
+
+    /// Snapshot of the current configuration; a request keeps one for its whole life.
+    pub fn live(&self) -> Arc<Live> {
+        self.live.read().expect("config lock").clone()
+    }
+
+    /// Swaps in a new configuration. On error the running one stays.
+    pub fn reload(&self, cfg: Config) -> Result<()> {
+        let live = Live::build(cfg)?;
+        self.budget.reconfigure(live.cfg.budget.clone());
+        *self.live.write().expect("config lock") = Arc::new(live);
+        Ok(())
     }
 
     /// Authenticates the caller and returns the budget key to charge.
     pub fn authorize(&self, headers: &HeaderMap) -> Result<String, Response> {
-        if self.clients.is_empty() {
+        let live = self.live();
+        if live.clients.is_empty() {
             return Ok(headers
                 .get("x-oxcage-budget-key")
                 .and_then(|v| v.to_str().ok())
@@ -67,7 +108,7 @@ impl AppState {
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.strip_prefix("Bearer "))
             .unwrap_or("");
-        self.clients
+        live.clients
             .iter()
             .find(|(key, _)| constant_time_eq(key.as_bytes(), presented.as_bytes()))
             .map(|(_, budget)| budget.clone())
@@ -103,9 +144,80 @@ pub fn next_request_id() -> String {
     )
 }
 
+/// Usage per budget key. With client keys configured a caller sees only its own.
+async fn usage(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let key = match st.authorize(&headers) {
+        Ok(k) => k,
+        Err(r) => return r,
+    };
+    let restricted = !st.live().clients.is_empty();
+    let mut all = st.budget.all_usage();
+    if restricted {
+        all.retain(|k, _| *k == key);
+        all.entry(key.clone())
+            .or_insert_with(|| st.budget.usage(&key));
+    }
+    let keys: Map<String, serde_json::Value> = all
+        .into_iter()
+        .map(|(k, u)| {
+            let l = st.budget.limit(&k);
+            (
+                k,
+                json!({
+                    "tokens": u.tokens, "usd": u.usd, "requests": u.requests,
+                    "limit": {"max_tokens": l.max_tokens, "max_usd": l.max_usd, "max_rpm": l.max_rpm},
+                }),
+            )
+        })
+        .collect();
+    axum::Json(json!({"period": st.budget.period(), "keys": keys})).into_response()
+}
+
+/// Prometheus scrape endpoint.
+async fn metrics_text(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(r) = st.authorize(&headers) {
+        return r;
+    }
+    let mut out = st.metrics.render();
+    out.push_str("# TYPE oxcage_provider_circuit_open gauge\n");
+    for p in st.breaker.open_providers() {
+        gauge(
+            &mut out,
+            "oxcage_provider_circuit_open",
+            &[("provider", &p)],
+            1.0,
+        );
+    }
+    out.push_str("# TYPE oxcage_budget_tokens_used gauge\n# TYPE oxcage_budget_usd_used gauge\n");
+    for (k, u) in st.budget.all_usage() {
+        gauge(
+            &mut out,
+            "oxcage_budget_tokens_used",
+            &[("budget_key", &k)],
+            u.tokens as f64,
+        );
+        gauge(
+            &mut out,
+            "oxcage_budget_usd_used",
+            &[("budget_key", &k)],
+            u.usd,
+        );
+    }
+    (
+        [(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        out,
+    )
+        .into_response()
+}
+
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/healthz", get(|| async { "ok" }))
+        .route("/usage", get(usage))
+        .route("/metrics", get(metrics_text))
         .route("/v1/chat/completions", post(llm_proxy::chat_completions))
         .route("/v1/responses", post(llm_proxy::responses))
         .route("/mcp", post(mcp_firewall::handle))
@@ -113,8 +225,55 @@ pub fn router(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
-/// Binds `cfg.gateway.listen` and serves until Ctrl-C.
-pub async fn serve(cfg: Config, sandbox_tools: bool) -> Result<()> {
+/// Background upkeep: saves budget usage and, when `reload_from` is set, reloads
+/// that file whenever its modification time or size changes. A file that fails to
+/// parse or validate is logged and the running configuration stays.
+pub fn spawn_maintenance(state: Arc<AppState>, reload_from: Option<PathBuf>, every: Duration) {
+    let stamp = |p: &PathBuf| {
+        std::fs::metadata(p)
+            .ok()
+            .map(|m| (m.modified().ok(), m.len()))
+    };
+    let mut seen = reload_from.as_ref().and_then(stamp);
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(every);
+        loop {
+            tick.tick().await;
+            if let Err(e) = state.budget.flush() {
+                tracing::warn!("{e:#}");
+            }
+            let Some(path) = &reload_from else { continue };
+            let now = stamp(path);
+            if now.is_none() || now == seen {
+                continue;
+            }
+            seen = now;
+            match Config::load(path).and_then(|c| state.reload(c)) {
+                Ok(()) => {
+                    tracing::info!("reloaded {}", path.display());
+                    state.audit.log(
+                        "config_reload",
+                        json!({"path": path.display().to_string(), "ok": true}),
+                    );
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "keeping previous config, {} is invalid: {e:#}",
+                        path.display()
+                    );
+                    state.audit.log(
+                        "config_reload",
+                        json!({"path": path.display().to_string(), "ok": false, "error": format!("{e:#}")}),
+                    );
+                }
+            }
+        }
+    });
+}
+
+/// Binds `cfg.gateway.listen` and serves until Ctrl-C. `reload_from` is the
+/// config file to watch for changes.
+pub async fn serve(cfg: Config, sandbox_tools: bool, reload_from: Option<PathBuf>) -> Result<()> {
     let addr: SocketAddr = cfg
         .gateway
         .listen
@@ -129,14 +288,16 @@ pub async fn serve(cfg: Config, sandbox_tools: bool) -> Result<()> {
         .await
         .with_context(|| format!("binding {addr}"))?;
     let state = AppState::new(cfg, sandbox_tools)?;
+    spawn_maintenance(state.clone(), reload_from, Duration::from_secs(2));
     tracing::info!(
-        "oxcage gateway on http://{addr} (LLM: /v1/chat/completions, /v1/responses; MCP: /mcp; sandbox tools: {})",
+        "oxcage gateway on http://{addr} (LLM: /v1/chat/completions, /v1/responses; MCP: /mcp; /usage, /metrics; sandbox tools: {})",
         if sandbox_tools { "on" } else { "off" }
     );
-    axum::serve(listener, router(state))
+    axum::serve(listener, router(state.clone()))
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
         })
         .await?;
+    state.budget.flush()?;
     Ok(())
 }

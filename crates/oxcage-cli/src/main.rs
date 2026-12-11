@@ -211,7 +211,8 @@ async fn serve(config: &Path, listen: Option<String>, sandbox_tools: bool) -> Re
     if let Some(l) = listen {
         cfg.gateway.listen = l;
     }
-    oxcage_gateway::serve(cfg, sandbox_tools).await
+    let reload_from = config.exists().then(|| config.to_path_buf());
+    oxcage_gateway::serve(cfg, sandbox_tools, reload_from).await
 }
 
 async fn sandbox_run(config: &Path, a: RunArgs) -> Result<ExitCode> {

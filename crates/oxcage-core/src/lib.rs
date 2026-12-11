@@ -4,9 +4,11 @@
 pub mod audit;
 pub mod budget;
 pub mod config;
+pub mod ratelimit;
 pub mod redactor;
 
 pub use audit::AuditLogger;
 pub use budget::BudgetTracker;
 pub use config::Config;
+pub use ratelimit::RateLimiter;
 pub use redactor::{Redactor, Vault};

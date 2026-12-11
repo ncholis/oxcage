@@ -211,13 +211,34 @@ impl ProviderConfig {
     }
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RoutingConfig {
     /// Provider order. Empty means the order of `[[providers]]`.
     pub fallback: Vec<String>,
     /// Models to try, in order, after every provider failed the requested model.
     pub model_fallbacks: BTreeMap<String, Vec<String>>,
+    /// Extra attempts on the same provider after a network error or 5xx.
+    pub retries: u32,
+    /// Delay before the first retry; doubles on each further one.
+    pub retry_backoff_ms: u64,
+    /// Consecutive failures that open a provider's circuit. 0 disables the breaker.
+    pub breaker_failures: u32,
+    /// How long an open circuit skips the provider.
+    pub breaker_cooldown_secs: u64,
+}
+
+impl Default for RoutingConfig {
+    fn default() -> Self {
+        Self {
+            fallback: Vec::new(),
+            model_fallbacks: BTreeMap::new(),
+            retries: 1,
+            retry_backoff_ms: 200,
+            breaker_failures: 5,
+            breaker_cooldown_secs: 30,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -226,7 +247,22 @@ pub struct BudgetConfig {
     /// Default limits per budget key. 0 means unlimited.
     pub max_tokens: u64,
     pub max_usd: f64,
+    /// Requests per minute per key. 0 means unlimited.
+    pub max_rpm: u64,
+    /// Usage counters reset at the start of each UTC day or month.
+    pub period: BudgetPeriod,
+    /// JSON file that keeps usage across restarts. Empty keeps it in memory only.
+    pub state_file: String,
     pub keys: BTreeMap<String, BudgetLimit>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BudgetPeriod {
+    #[default]
+    None,
+    Daily,
+    Monthly,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -234,6 +270,7 @@ pub struct BudgetConfig {
 pub struct BudgetLimit {
     pub max_tokens: u64,
     pub max_usd: f64,
+    pub max_rpm: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]

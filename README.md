@@ -124,13 +124,24 @@ oxcage audit --kind mcp_tool_call -n 20
 | `[[providers]]` | OpenAI, Anthropic, Gemini, Ollama | `name`, `kind` (`openai`, `anthropic`, `gemini`, `ollama`, `openai_compatible`), `base_url`, `api_key_env`, `models` (globs), `input_usd_per_mtok`, `output_usd_per_mtok`. |
 | `routing.fallback` | provider order | Order tried on network error, 429 or 5xx. `provider/model` pins the first attempt. |
 | `routing.model_fallbacks` | none | `"gpt-4o" = ["claude-sonnet-4-5"]`: models tried after all providers failed. |
+| `routing.retries`, `routing.retry_backoff_ms` | `1`, `200` | Extra attempts on the same provider after a network error or 5xx, backoff doubling each time. A 429 goes straight to the next provider. |
+| `routing.breaker_failures`, `routing.breaker_cooldown_secs` | `5`, `30` | After this many consecutive failures a provider is skipped for the cooldown; `0` disables the breaker. |
 | `budget.max_tokens`, `budget.max_usd` | `0` (unlimited) | Default limit per budget key. |
+| `budget.max_rpm` | `0` (unlimited) | Requests per minute per key; over the limit gets HTTP 429 `rate_limit_exceeded` with `Retry-After`. Also settable per key. |
+| `budget.period` | `none` | `daily` or `monthly`: usage resets at the start of each UTC day or month. |
+| `budget.state_file` | empty | JSON file that keeps usage across restarts (saved every 2 s and on shutdown). |
 | `[budget.keys.<name>]` | none | Per-key override. Over-limit requests get HTTP 429 `budget_exceeded`. |
 | `mcp.upstream` | empty | Streamable-HTTP MCP server for allowed calls. Empty: oxcage serves only sandbox tools. |
 | `mcp.allow`, `mcp.deny` | read/list/search/get, delete/shell/exec | Tool name globs. Deny wins. |
 | `mcp.default_action` | `deny` | For tools matching neither list. |
 | `mcp.sandbox_tools` | `["oxcage_exec"]` | Executed locally under `oxcage up`, refused under `oxcage gateway`. |
 | `sandbox.profiles.<name>` | `default` | `work_dir`, `ro_mounts`, `allow_net_hosts`, `env_allowlist`, `env`, `timeout_secs` (60), `max_memory_mb` (2048), `max_processes` (64), `backend` (`auto`, `native`, `container`, `none`), `container_runtime`, `container_image`, `credentials`. |
+
+## Operations
+
+- `GET /usage`: tokens, USD, requests and limits per budget key. With client keys configured a caller sees only its own.
+- `GET /metrics`: Prometheus text format: requests, latency sum and count, tokens, cost, redactions, upstream failures, rate-limit and budget denials, MCP decisions, open circuits. Needs a client key when `[[gateway.clients]]` is set.
+- Config reload: `oxcage up` and `oxcage gateway` watch the config file and apply changes within about 2 s: providers, routing, redaction, MCP policy, budget limits and client keys. `gateway.listen`, `audit.path` and `budget.state_file` need a restart. An invalid file is logged and the running configuration stays.
 
 `credentials` lets sandboxed code call the gateway without holding a key: the egress proxy adds the header to plain-HTTP requests for loopback hosts only.
 

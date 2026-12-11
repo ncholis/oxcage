@@ -75,11 +75,14 @@ fn local_tools(st: &AppState) -> Vec<Value> {
     if !st.sandbox_tools {
         return Vec::new();
     }
-    st.cfg
+    let live = st.live();
+    live.cfg
         .mcp
         .sandbox_tools
         .iter()
-        .filter(|t| !t.contains('*') && !matches!(decide(&st.cfg.mcp, true, t), Decision::Deny(_)))
+        .filter(|t| {
+            !t.contains('*') && !matches!(decide(&live.cfg.mcp, true, t), Decision::Deny(_))
+        })
         .map(|t| exec_tool_schema(t))
         .collect()
 }
@@ -102,17 +105,20 @@ pub async fn handle(State(st): State<Arc<AppState>>, headers: HeaderMap, body: B
     }
     let id = msg.get("id").cloned();
     let method = msg["method"].as_str().unwrap_or_default().to_string();
-    let upstream = st.cfg.mcp.upstream.trim();
+    let live = st.live();
+    let upstream = live.cfg.mcp.upstream.trim();
 
     if method == "tools/call" {
         let tool = msg["params"]["name"].as_str().unwrap_or_default();
-        let decision = decide(&st.cfg.mcp, st.sandbox_tools, tool);
+        let decision = decide(&live.cfg.mcp, st.sandbox_tools, tool);
         let request_id = next_request_id();
         let (label, reason) = match &decision {
             Decision::Allow => ("allow", None),
             Decision::Sandbox => ("sandbox", None),
             Decision::Deny(r) => ("deny", Some(r.as_str())),
         };
+        st.metrics
+            .add("oxcage_mcp_decisions_total", &[("decision", label)], 1.0);
         st.audit.log(
             "mcp_tool_call",
             json!({"request_id": request_id, "budget_key": key, "tool": tool, "decision": label, "reason": reason}),
@@ -215,8 +221,11 @@ async fn forward(
             Ok(mut v) => {
                 if let Some(tools) = v.pointer_mut("/result/tools").and_then(Value::as_array_mut) {
                     tools.retain(|t| {
-                        decide(&st.cfg.mcp, false, t["name"].as_str().unwrap_or_default())
-                            == Decision::Allow
+                        decide(
+                            &st.live().cfg.mcp,
+                            false,
+                            t["name"].as_str().unwrap_or_default(),
+                        ) == Decision::Allow
                     });
                     tools.extend(local_tools(st));
                 }
@@ -256,7 +265,8 @@ async fn sandbox_call(st: &AppState, id: Value, args: &Value) -> Response {
     if argv.is_empty() {
         return rpc_error(id, -32602, "provide 'command' or 'language' + 'code'");
     }
-    let spec = match st.cfg.profile(st.cfg.mcp.sandbox_profile.as_deref()) {
+    let live = st.live();
+    let spec = match live.cfg.profile(live.cfg.mcp.sandbox_profile.as_deref()) {
         Ok(s) => s,
         Err(e) => return rpc_error(id, -32603, &e.to_string()),
     };
