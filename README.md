@@ -117,6 +117,7 @@ oxcage audit --kind mcp_tool_call -n 20
 | `gateway.request_timeout_secs` | `300` | Limit per upstream call, streamed body included. |
 | `[[gateway.clients]]` `key_env`, `budget_key` | none | Client keys (from env) and the budget each is charged to. Without clients the `x-oxcage-budget-key` header picks the budget. |
 | `audit.path` | `oxcage-audit.jsonl` | Append-only log; empty disables it. |
+| `audit.max_bytes`, `audit.keep_files` | `0`, `5` | Rotate to `path.1` .. `path.N` once the file would pass `max_bytes` (`0` = never). Records are hash-chained across rotations; `oxcage audit --verify` checks the chain. |
 | `redaction.enabled` | `true` | Scrub request bodies before they leave. |
 | `redaction.rehydrate_responses` | `true` | Restore original values in responses. |
 | `redaction.detectors` | all | `anthropic_key`, `openai_key`, `aws_key`, `github_token`, `bearer_token`, `email`, `nik`, `credit_card` (Luhn), `phone`. |
@@ -134,11 +135,14 @@ oxcage audit --kind mcp_tool_call -n 20
 | `mcp.upstream` | empty | Streamable-HTTP MCP server for allowed calls. Empty: oxcage serves only sandbox tools. |
 | `mcp.allow`, `mcp.deny` | read/list/search/get, delete/shell/exec | Tool name globs. Deny wins. |
 | `mcp.default_action` | `deny` | For tools matching neither list. |
+| `[[mcp.rules]]` `tool`, `arg`, `allow_match`, `deny_match`, `max_len` | none | Argument checks for calls the lists allow. Every string under `arg` (`a.b` reaches into objects) must match an `allow_match` glob, match no `deny_match` glob and fit `max_len`. A missing argument skips the rule. |
+| `mcp.pin_file` | empty | Pins each upstream tool's description and schema on first sight. A tool that changes later is hidden and refused until its entry is removed from the file. |
 | `mcp.sandbox_tools` | `["oxcage_exec"]` | Executed locally under `oxcage up`, refused under `oxcage gateway`. |
 | `sandbox.profiles.<name>` | `default` | `work_dir`, `ro_mounts`, `allow_net_hosts`, `env_allowlist`, `env`, `timeout_secs` (60), `max_memory_mb` (2048), `max_processes` (64), `backend` (`auto`, `native`, `container`, `none`), `container_runtime`, `container_image`, `credentials`. |
 
 ## Operations
 
+- `POST /v1/embeddings` is proxied like chat completions (redaction, routing, budgets). Anthropic providers are skipped for it.
 - `GET /usage`: tokens, USD, requests and limits per budget key. With client keys configured a caller sees only its own.
 - `GET /metrics`: Prometheus text format: requests, latency sum and count, tokens, cost, redactions, upstream failures, rate-limit and budget denials, MCP decisions, open circuits. Needs a client key when `[[gateway.clients]]` is set.
 - Config reload: `oxcage up` and `oxcage gateway` watch the config file and apply changes within about 2 s: providers, routing, redaction, MCP policy, budget limits and client keys. `gateway.listen`, `audit.path` and `budget.state_file` need a restart. An invalid file is logged and the running configuration stays.
@@ -174,7 +178,7 @@ oxcage [-c oxcage.toml] <command>
           --memory MIB              memory limit, 0 = unlimited
           --backend auto|native|container|none
       -v, --verbose                 print applied isolation layers
-  audit [--kind KIND] [-n N] [--json] [--file PATH]
+  audit [--kind KIND] [-n N] [--json] [--file PATH] [--verify]
 ```
 
 `OXCAGE_CONFIG` overrides the config path. `RUST_LOG=debug` raises log verbosity.
@@ -191,6 +195,10 @@ oxcage [-c oxcage.toml] <command>
 ```sh
 cargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings && cargo test --workspace
 ```
+
+## Security
+
+See [SECURITY.md](SECURITY.md) for what oxcage enforces on each platform, its known limits and how to report a vulnerability.
 
 ## License
 

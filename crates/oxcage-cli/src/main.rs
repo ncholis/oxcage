@@ -63,6 +63,9 @@ enum Cmd {
         /// Log file. Defaults to audit.path from the config.
         #[arg(long)]
         file: Option<PathBuf>,
+        /// Check the hash chain instead of printing records; exit 1 if it is broken.
+        #[arg(long)]
+        verify: bool,
     },
 }
 
@@ -177,6 +180,7 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
             tail,
             json,
             file,
+            verify,
         } => {
             let path = match file {
                 Some(f) => f,
@@ -184,6 +188,22 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
             };
             if path.as_os_str().is_empty() {
                 bail!("audit logging is disabled (audit.path is empty)");
+            }
+            if verify {
+                let v = oxcage_core::audit::verify_log(&path)?;
+                return Ok(match v.broken_at {
+                    None => {
+                        println!(
+                            "chain intact: {} records ({} unchained)",
+                            v.records, v.unchained
+                        );
+                        ExitCode::SUCCESS
+                    }
+                    Some(line) => {
+                        println!("chain BROKEN at line {line} of {} records", v.records);
+                        ExitCode::FAILURE
+                    }
+                });
             }
             let records: Vec<_> = oxcage_core::audit::read_log(&path)?
                 .into_iter()

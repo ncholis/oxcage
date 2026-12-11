@@ -108,12 +108,18 @@ pub struct ClientKey {
 pub struct AuditConfig {
     /// JSONL file path. Empty string disables the audit log.
     pub path: String,
+    /// Rotate once the file would pass this size. 0 means never.
+    pub max_bytes: u64,
+    /// Rotated files kept (`path.1` is the newest).
+    pub keep_files: u32,
 }
 
 impl Default for AuditConfig {
     fn default() -> Self {
         Self {
             path: "oxcage-audit.jsonl".into(),
+            max_bytes: 0,
+            keep_files: 5,
         }
     }
 }
@@ -200,6 +206,11 @@ impl ProviderConfig {
 
     pub fn serves(&self, model: &str) -> bool {
         self.models.is_empty() || self.models.iter().any(|p| glob_match(p, model))
+    }
+
+    /// Anthropic has no OpenAI-compatible embeddings endpoint.
+    pub fn supports_embeddings(&self) -> bool {
+        self.kind != ProviderKind::Anthropic
     }
 
     /// Only OpenAI and generic OpenAI-compatible servers implement `/v1/responses`.
@@ -291,6 +302,12 @@ pub struct McpConfig {
     /// Tools executed by oxcage itself inside the sandbox (only under `oxcage up`).
     pub sandbox_tools: Vec<String>,
     pub sandbox_profile: Option<String>,
+    /// Argument checks applied to calls the tool rules would otherwise allow.
+    pub rules: Vec<McpRule>,
+    /// JSON file pinning each upstream tool's definition on first sight. A tool whose
+    /// description or schema later changes is hidden and its calls are refused until
+    /// its entry is removed from the file. Empty disables pinning.
+    pub pin_file: String,
 }
 
 impl Default for McpConfig {
@@ -302,8 +319,27 @@ impl Default for McpConfig {
             deny: Vec::new(),
             sandbox_tools: vec!["oxcage_exec".into()],
             sandbox_profile: None,
+            rules: Vec::new(),
+            pin_file: String::new(),
         }
     }
+}
+
+/// Constraint on one argument of the tools matching `tool`. Every string found
+/// under the argument (nested values and arrays included) is checked.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct McpRule {
+    /// Tool name glob.
+    pub tool: String,
+    /// Argument name; `a.b` reaches into nested objects. A missing argument skips the rule.
+    pub arg: String,
+    /// The value must match one of these globs.
+    pub allow_match: Vec<String>,
+    /// The value must match none of these globs.
+    pub deny_match: Vec<String>,
+    /// Longest accepted string. 0 means no limit.
+    pub max_len: usize,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

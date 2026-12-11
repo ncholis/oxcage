@@ -22,6 +22,7 @@ use crate::{AppState, error_response, next_request_id};
 enum Endpoint {
     Chat,
     Responses,
+    Embeddings,
 }
 
 pub async fn chat_completions(
@@ -40,6 +41,14 @@ pub async fn responses(
     proxy(st, headers, body, Endpoint::Responses).await
 }
 
+pub async fn embeddings(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    proxy(st, headers, body, Endpoint::Embeddings).await
+}
+
 /// Providers to try, in order, each with the model name to send.
 fn candidates<'a>(cfg: &'a Config, model: &str, ep: Endpoint) -> Vec<(&'a ProviderConfig, String)> {
     let providers = &cfg.providers;
@@ -52,7 +61,11 @@ fn candidates<'a>(cfg: &'a Config, model: &str, ep: Endpoint) -> Vec<(&'a Provid
             .filter_map(|n| providers.iter().find(|p| &p.name == n))
             .collect()
     };
-    let usable = |p: &ProviderConfig| ep == Endpoint::Chat || p.supports_responses();
+    let usable = |p: &ProviderConfig| match ep {
+        Endpoint::Chat => true,
+        Endpoint::Responses => p.supports_responses(),
+        Endpoint::Embeddings => p.supports_embeddings(),
+    };
 
     let mut out = Vec::new();
     // "provider/model" pins the first attempt to one provider.
@@ -163,6 +176,7 @@ async fn proxy(st: Arc<AppState>, headers: HeaderMap, body: Bytes, ep: Endpoint)
     let path = match ep {
         Endpoint::Chat => "chat/completions",
         Endpoint::Responses => "responses",
+        Endpoint::Embeddings => "embeddings",
     };
     let timeout = Duration::from_secs(live.cfg.gateway.request_timeout_secs.max(1));
     let routing = &live.cfg.routing;

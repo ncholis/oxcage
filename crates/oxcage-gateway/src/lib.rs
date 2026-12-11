@@ -3,6 +3,7 @@
 pub mod llm_proxy;
 pub mod mcp_firewall;
 pub mod metrics;
+pub mod pins;
 pub mod resilience;
 
 use std::net::SocketAddr;
@@ -22,6 +23,7 @@ use serde_json::{Map, json};
 use tokio::net::TcpListener;
 
 use crate::metrics::{Metrics, gauge};
+use crate::pins::Pins;
 use crate::resilience::Breaker;
 
 /// The part of the configuration a running gateway can swap without a restart.
@@ -56,6 +58,7 @@ pub struct AppState {
     pub limiter: RateLimiter,
     pub breaker: Breaker,
     pub metrics: Metrics,
+    pub pins: Pins,
     pub audit: AuditLogger,
     pub http: reqwest::Client,
     /// Set by `oxcage up`: MCP sandbox tools run locally instead of being refused.
@@ -67,13 +70,18 @@ impl AppState {
         let live = Live::build(cfg)?;
         Ok(Arc::new(Self {
             budget: BudgetTracker::open(live.cfg.budget.clone())?,
-            audit: AuditLogger::open(&live.cfg.audit.path)?,
+            audit: AuditLogger::open_with(
+                &live.cfg.audit.path,
+                live.cfg.audit.max_bytes,
+                live.cfg.audit.keep_files,
+            )?,
             http: reqwest::Client::builder()
                 .connect_timeout(Duration::from_secs(10))
                 .build()?,
             limiter: RateLimiter::default(),
             breaker: Breaker::default(),
             metrics: Metrics::default(),
+            pins: Pins::default(),
             sandbox_tools,
             live: RwLock::new(Arc::new(live)),
         }))
@@ -220,6 +228,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/metrics", get(metrics_text))
         .route("/v1/chat/completions", post(llm_proxy::chat_completions))
         .route("/v1/responses", post(llm_proxy::responses))
+        .route("/v1/embeddings", post(llm_proxy::embeddings))
         .route("/mcp", post(mcp_firewall::handle))
         .layer(DefaultBodyLimit::max(32 * 1024 * 1024))
         .with_state(state)

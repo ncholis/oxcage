@@ -46,6 +46,45 @@ pub fn decide(cfg: &McpConfig, sandbox_enabled: bool, tool: &str) -> Decision {
     }
 }
 
+fn lookup<'a>(args: &'a Value, path: &str) -> Option<&'a Value> {
+    path.split('.').try_fold(args, |v, k| v.get(k))
+}
+
+fn strings<'a>(v: &'a Value, out: &mut Vec<&'a str>) {
+    match v {
+        Value::String(s) => out.push(s),
+        Value::Array(a) => a.iter().for_each(|x| strings(x, out)),
+        Value::Object(o) => o.values().for_each(|x| strings(x, out)),
+        _ => {}
+    }
+}
+
+/// First `[[mcp.rules]]` violation in the call's arguments, if any.
+pub fn check_args(cfg: &McpConfig, tool: &str, args: &Value) -> Option<String> {
+    for r in cfg.rules.iter().filter(|r| glob_match(&r.tool, tool)) {
+        let Some(v) = lookup(args, &r.arg) else {
+            continue;
+        };
+        let mut found = Vec::new();
+        strings(v, &mut found);
+        for s in found {
+            if r.max_len > 0 && s.len() > r.max_len {
+                return Some(format!("argument '{}' is longer than {}", r.arg, r.max_len));
+            }
+            if let Some(p) = r.deny_match.iter().find(|p| glob_match(p, s)) {
+                return Some(format!("argument '{}' matches deny pattern '{p}'", r.arg));
+            }
+            if !r.allow_match.is_empty() && !r.allow_match.iter().any(|p| glob_match(p, s)) {
+                return Some(format!(
+                    "argument '{}' is outside the allowed patterns",
+                    r.arg
+                ));
+            }
+        }
+    }
+    None
+}
+
 fn rpc_result(id: Value, result: Value) -> Response {
     axum::Json(json!({"jsonrpc": "2.0", "id": id, "result": result})).into_response()
 }
@@ -110,7 +149,17 @@ pub async fn handle(State(st): State<Arc<AppState>>, headers: HeaderMap, body: B
 
     if method == "tools/call" {
         let tool = msg["params"]["name"].as_str().unwrap_or_default();
-        let decision = decide(&live.cfg.mcp, st.sandbox_tools, tool);
+        let mut decision = decide(&live.cfg.mcp, st.sandbox_tools, tool);
+        if !matches!(decision, Decision::Deny(_)) {
+            if let Some(why) = check_args(&live.cfg.mcp, tool, &msg["params"]["arguments"]) {
+                decision = Decision::Deny(why);
+            } else if decision == Decision::Allow
+                && !live.cfg.mcp.pin_file.is_empty()
+                && st.pins.is_changed(tool)
+            {
+                decision = Decision::Deny("definition changed since it was pinned".into());
+            }
+        }
         let request_id = next_request_id();
         let (label, reason) = match &decision {
             Decision::Allow => ("allow", None),
@@ -220,12 +269,20 @@ async fn forward(
         match serde_json::from_slice::<Value>(&bytes) {
             Ok(mut v) => {
                 if let Some(tools) = v.pointer_mut("/result/tools").and_then(Value::as_array_mut) {
+                    let live = st.live();
+                    let pin = live.cfg.mcp.pin_file.trim();
+                    let changed = if pin.is_empty() {
+                        Vec::new()
+                    } else {
+                        st.pins.observe(pin, tools)
+                    };
+                    if !changed.is_empty() {
+                        st.audit.log("mcp_tool_changed", json!({"tools": changed}));
+                    }
                     tools.retain(|t| {
-                        decide(
-                            &st.live().cfg.mcp,
-                            false,
-                            t["name"].as_str().unwrap_or_default(),
-                        ) == Decision::Allow
+                        let name = t["name"].as_str().unwrap_or_default();
+                        decide(&live.cfg.mcp, false, name) == Decision::Allow
+                            && !changed.iter().any(|c| c == name)
                     });
                     tools.extend(local_tools(st));
                 }

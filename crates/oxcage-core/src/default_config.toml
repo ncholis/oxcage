@@ -22,6 +22,11 @@ request_timeout_secs = 300
 # Append-only JSONL log of LLM calls, MCP tool decisions, sandbox runs and
 # egress decisions. Empty string disables it.
 path = "oxcage-audit.jsonl"
+# Each record carries the SHA-256 of the previous line; `oxcage audit --verify`
+# checks the chain. Rotate to path.1 .. path.N once the file would pass max_bytes
+# (0 = never).
+max_bytes = 0
+keep_files = 5
 
 [redaction]
 enabled = true
@@ -121,10 +126,22 @@ default_action = "deny"
 allow = ["read_*", "list_*", "search_*", "get_*"]
 # Deny rules win over allow rules.
 deny = ["*delete*", "*shell*", "*exec*"]
+# Pin every upstream tool definition (description + schema) on first sight in this
+# file. A tool that changes later is hidden and refused until its entry is removed.
+pin_file = ""
 # Tools oxcage executes itself inside the sandbox when started with `oxcage up`.
 # They are refused under plain `oxcage gateway`.
 sandbox_tools = ["oxcage_exec"]
 # sandbox_profile = "default"
+
+# Argument rules, checked for calls the lists above allow. Every string under the
+# argument is tested; "*" is the only wildcard.
+# [[mcp.rules]]
+# tool = "read_*"
+# arg = "path"
+# allow_match = ["/workspace/*"]
+# deny_match = ["*..*", "*/.ssh/*", "*.pem"]
+# max_len = 4096
 
 [sandbox]
 default_profile = "default"
