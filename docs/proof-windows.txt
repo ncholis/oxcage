@@ -1,0 +1,51 @@
+
+== version ==
+oxcage 0.1.0
+host: MINGW64_NT-10.0-22631 x86_64
+
+== 1. PII and secrets never reach the provider (and come back to the client) ==
+client sent:      Mail budi@example.com, NIK 3201234501900001, card 4111111111111111, key sk-ant-abcdefghijklmnopqrstuvwxyz123456
+provider received: Mail [[OXC_EMAIL_1]], NIK [[OXC_NIK_1]], card [[OXC_NIK_2]], key [[OXC_ANTHROPIC_KEY_1]]
+client received:   You said: Mail budi@example.com, NIK 3201234501900001, card 4111111111111111, key sk-ant-abcdefghijklmnopqrstuvwxyz123456
+
+== 2. Provider fallback: first provider is down ==
+x-oxcage-provider: mock
+HTTP/1.1 200 OK
+
+== 3. Token budget (key 'tight' is capped at 100 tokens; each call costs 150) ==
+call 1 -> HTTP/1.1 200 OK
+call 2 -> HTTP/1.1 429 Too Many Requests
+call 3 -> HTTP/1.1 429 Too Many Requests
+body: {"error":{"message":"budget 'tight' exhausted: 150 tokens / $0.0002 used (limits: 100 tokens, $0.0000; 0 = unlimited)","type":"budget_exceeded"}}
+usage:
+{"keys":{"research":{"limit":{"max_rpm":0,"max_tokens":0,"max_usd":0.0},"requests":1,"tokens":150,"usd":0.00018},"tight":{"limit":{"max_rpm":0,"max_tokens":100,"max_usd":0.0},"requests":1,"tokens":150,"usd":0.00018}},"period":""}
+
+== 4. MCP firewall in front of a stdio server (policy: allow files__echo only) ==
+tools/list:   {"id":1,"jsonrpc":"2.0","result":{"tools":[{"description":"Echo","name":"files__echo"}]}}
+echo:         {"id":2,"jsonrpc":"2.0","result":{"content":[{"text":"stdio ok","type":"text"}]}}
+delete_all:   {"error":{"code":-32001,"message":"oxcage: tool 'files__delete_all' blocked by policy (not in allow list)"},"id":3,"jsonrpc":"2.0"}
+
+== 5. Sandbox: a host file outside the workdir ==
+--- without sandbox (backend none):
+  hunter2-top-secret
+--- inside the sandbox:
+  Access is denied.
+  oxcage: exit=1 timed_out=false 124ms isolation=[env:scrubbed, fs:ephemeral-workdir, net:no-proxy-route, timeout:60s, windows:appcontainer(fs+net), windows:job-memory=2048MiB, windows:job-processes=64]
+  exit code: 1
+
+== 6. Sandbox: network (a local server is listening on 127.0.0.1:18788) ==
+--- without sandbox:
+  http 200
+--- inside the sandbox:
+  http 000
+  oxcage: exit=28 timed_out=false 5066ms isolation=[env:scrubbed, fs:ephemeral-workdir, net:no-proxy-route, timeout:60s, windows:appcontainer(fs+net), windows:job-memory=2048MiB, windows:job-processes=64]
+
+== 7. Audit log with hash chain ==
+2026-12-11T19:31:13.272Z  budget_denied  {"budget_key":"tight","request_id":"oxc-1a2669690f8-2"}
+2026-12-11T19:31:13.385Z  budget_denied  {"budget_key":"tight","request_id":"oxc-1a266969169-3"}
+2026-12-11T19:31:13.497Z  budget_denied  {"budget_key":"tight","request_id":"oxc-1a2669691d9-4"}
+2026-12-11T19:31:13.714Z  mcp_tool_call  {"budget_key":"default","decision":"allow","reason":null,"request_id":"oxc-1a2669692b2-5","tool":"files__echo"}
+2026-12-11T19:31:13.790Z  mcp_tool_call  {"budget_key":"default","decision":"deny","reason":"not in allow list","request_id":"oxc-1a2669692fe-6","tool":"files__delete_all
+chain intact: 7 records (0 unchained)
+--- after editing one record by hand:
+chain BROKEN at line 2 of 7 records

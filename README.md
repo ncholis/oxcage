@@ -125,6 +125,55 @@ Read what happened:
 oxcage audit --kind mcp_tool_call -n 20
 ```
 
+## Does it actually work?
+
+Every claim above is exercised by `scripts/proof.sh`: it starts the release binary against a local stand-in LLM provider (`tests/bin/mock_llm.rs`, which records exactly what it receives) and a stdio MCP server, then drives the gateway and the sandbox with `curl`. No API keys, no internet.
+
+```sh
+cargo build --release --bins
+scripts/proof.sh
+```
+
+Excerpt (trimmed) of one real run on Windows 11 (full output: [docs/proof-windows.txt](docs/proof-windows.txt)):
+
+```text
+== 1. PII and secrets never reach the provider (and come back to the client) ==
+client sent:       Mail budi@example.com, NIK 3201234501900001, card 4111111111111111, key sk-ant-abcdefghijklmnopqrstuvwxyz123456
+provider received: Mail [[OXC_EMAIL_1]], NIK [[OXC_NIK_1]], card [[OXC_NIK_2]], key [[OXC_ANTHROPIC_KEY_1]]
+client received:   You said: Mail budi@example.com, NIK 3201234501900001, card 4111111111111111, key sk-ant-...
+
+== 2. Provider fallback: first provider is down ==
+x-oxcage-provider: mock
+
+== 3. Token budget (key 'tight' is capped at 100 tokens; each call costs 150) ==
+call 1 -> HTTP/1.1 200 OK
+call 2 -> HTTP/1.1 429 Too Many Requests
+call 3 -> HTTP/1.1 429 Too Many Requests
+
+== 4. MCP firewall in front of a stdio server (policy: allow files__echo only) ==
+tools/list:   {"result":{"tools":[{"description":"Echo","name":"files__echo"}]}}   (delete_all is hidden)
+delete_all:   {"error":{"code":-32001,"message":"oxcage: tool 'files__delete_all' blocked by policy (not in allow list)"}}
+
+== 5. Sandbox: a host file outside the workdir ==
+--- without sandbox (backend none):     hunter2-top-secret
+--- inside the sandbox:                  Access is denied.   [windows:appcontainer(fs+net)]
+
+== 6. Sandbox: network (a local server is listening on 127.0.0.1:18788) ==
+--- without sandbox:                     http 200
+--- inside the sandbox:                  http 000            [windows:appcontainer(fs+net)]
+
+== 7. Audit log with hash chain ==
+chain intact: 7 records (0 unchained)
+--- after editing one record by hand:
+chain BROKEN at line 2 of 7 records
+```
+
+What this does and does not show:
+
+- The provider is a local stand-in, so it proves what oxcage sends and returns, not how a real OpenAI or Anthropic endpoint behaves. Streaming (SSE) and the other detectors are covered by the test suite (59 tests), not by this script.
+- The card number was redacted but labelled `NIK`: a 16-digit number matches the NIK detector first. It is hidden either way.
+- This run is Windows only. The `Proof` job in CI runs the same script on Linux, macOS and Windows and keeps each output as a build artifact. On macOS the file step is expected to show the secret: Seatbelt restricts writes and credential directories, not reads (see [SECURITY.md](SECURITY.md)).
+
 ## Configuration reference
 
 `oxcage init` writes [`oxcage.example.toml`](oxcage.example.toml) with every key documented. Every key is optional.

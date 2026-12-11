@@ -2,3 +2,4 @@
 oxcage.toml
 oxcage-audit.jsonl
 *.jsonl
+proof-output.txt

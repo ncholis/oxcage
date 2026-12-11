@@ -8,6 +8,11 @@ license.workspace = true
 publish = false
 
 [[bin]]
+name = "mock_llm"
+path = "tests/bin/mock_llm.rs"
+test = false
+
+[[bin]]
 name = "mock_mcp_stdio"
 path = "tests/bin/mock_mcp_stdio.rs"
 test = false
