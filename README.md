@@ -27,19 +27,11 @@ oxcage is one native binary that sits between AI agents and everything they touc
         response, placeholders restored, usage charged, JSONL audit record written
 ```
 
-## Comparison
+## When to use it
 
-|                                   | LiteLLM / Kong          | Firecracker / Docker        | oxcage                      |
-|-----------------------------------|-------------------------|-----------------------------|-----------------------------|
-| External database                 | Postgres (often Redis) for keys and spend | none          | none: TOML config + JSONL log |
-| Sandbox start                     | no sandbox              | VM boot or image pull       | process spawn, ~5 ms setup overhead |
-| Cross-platform without a daemon   | n/a                     | Linux KVM / Docker daemon   | Linux, macOS, Windows       |
-| Built-in PII and secret redaction | external guardrail (e.g. Presidio) | none             | built in, reversible        |
-| MCP tool firewall                 | MCP proxying in recent releases, separate policy setup | none | allow/deny + audit per call |
-| Deployment                        | Python service or gateway cluster | daemon + images   | single native binary        |
-| Where it is weaker                 | broad provider and plugin coverage | stronger isolation (VM, kernel boundary) | no Windows filesystem or network isolation, no stdio MCP upstream, heuristic injection scan; see SECURITY.md |
+Use oxcage when one machine or a small team needs a guard between agents and their providers and tools, without a database or a daemon fleet: one binary, one TOML file, one JSONL audit log.
 
-The setup overhead figure is measured: `oxcage sandbox run -- cmd /C exit 0` reports 53 ms against 48 ms for the bare command on Windows 11.
+Do not use it as a multi-tenant platform, or where you need VM-grade isolation of hostile code. The sandbox is an unprivileged process sandbox (namespaces and seccomp on Linux, Seatbelt on macOS, AppContainer or a Job Object on Windows); for stronger boundaries run the work in a VM or a microVM such as Firecracker. [SECURITY.md](SECURITY.md) lists what is and is not enforced on each platform.
 
 ## Installation
 
@@ -84,7 +76,7 @@ cosign verify-blob --bundle oxcage-x86_64-unknown-linux-gnu.tar.gz.sigstore.json
   oxcage-x86_64-unknown-linux-gnu.tar.gz
 ```
 
-Archives and `.sha256` files for every target are on [GitHub Releases](https://github.com/ncholis/oxcage/releases). Pin a version with `OXCAGE_VERSION=v0.1.0` for either installer.
+Archives and `.sha256` files for every target are on [GitHub Releases](https://github.com/ncholis/oxcage/releases). Pin a version with `OXCAGE_VERSION=v0.2.0` for either installer.
 
 ## Quickstart
 
