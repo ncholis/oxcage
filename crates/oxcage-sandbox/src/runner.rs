@@ -23,6 +23,10 @@ use tokio::task::JoinHandle;
 use crate::egress_proxy::EgressProxy;
 use crate::policy::{Backend, SandboxSpec, scrubbed_env};
 
+/// Fixed address of the egress-proxy bridge inside the Linux sandbox's private netns.
+#[cfg(target_os = "linux")]
+const BRIDGE_PORT: u16 = 3128;
+
 /// Per-stream capture limit; the rest is drained and dropped.
 const OUTPUT_CAP: u64 = 1 << 20;
 
@@ -85,7 +89,17 @@ pub async fn run(
         )
     };
     let proxy_addr = proxy.as_ref().map(EgressProxy::addr);
-    let env = scrubbed_env(spec, &work_dir, proxy_addr);
+    // The Linux native sandbox cannot see the host proxy, only its in-namespace bridge.
+    #[cfg(target_os = "linux")]
+    let env_proxy = match spec.backend {
+        Backend::Auto | Backend::Native => {
+            proxy_addr.map(|_| SocketAddr::from(([127, 0, 0, 1], BRIDGE_PORT)))
+        }
+        _ => proxy_addr,
+    };
+    #[cfg(not(target_os = "linux"))]
+    let env_proxy = proxy_addr;
+    let env = scrubbed_env(spec, &work_dir, env_proxy);
     let mut isolation = vec![
         "env:scrubbed".to_string(),
         if temp.is_some() {
@@ -236,6 +250,9 @@ async fn collect(task: Option<JoinHandle<String>>) -> String {
 enum Killer {
     #[cfg(unix)]
     Group(i32),
+    /// Process group plus the task bridging the sandbox's netns to the egress proxy.
+    #[cfg(target_os = "linux")]
+    Bridged(i32, tokio::task::AbortHandle),
     #[cfg(windows)]
     Job(win::Job),
     Container(String, String),
@@ -259,6 +276,14 @@ impl Killer {
             Killer::Group(pgid) => unsafe {
                 libc::kill(-pgid, libc::SIGKILL);
             },
+            #[cfg(target_os = "linux")]
+            Killer::Bridged(pgid, task) => {
+                task.abort();
+                // SAFETY: as for `Group`.
+                unsafe {
+                    libc::kill(-pgid, libc::SIGKILL);
+                }
+            }
             #[cfg(windows)]
             Killer::Job(job) => job.terminate(),
             Killer::Container(runtime, name) => {
@@ -368,6 +393,8 @@ fn seatbelt_profile(work_dir: &Path, home: Option<&Path>, proxy_port: Option<u16
 
 #[cfg(target_os = "linux")]
 mod native {
+    use std::os::fd::AsRawFd;
+
     use super::*;
 
     #[allow(clippy::too_many_arguments)]
@@ -394,17 +421,45 @@ mod native {
         // Mount points for the new root; the child mounts over this dir in its own
         // mount namespace, so the host copy stays empty and can go once the child has exec'd.
         let root = tempfile::Builder::new().prefix("oxcage-root-").tempdir()?;
-        // A network namespace would cut the sandbox off from the loopback proxy too.
-        let plan = linux::Plan::new(spec, proxy.is_none(), work_dir, root.path())?;
+        // The sandbox always gets its own, empty network namespace. When egress is
+        // allowed, the child opens a listener inside it and hands the fd back over
+        // this socket pair; the parent then bridges that listener to the host proxy.
+        let (parent_end, child_end) = std::os::unix::net::UnixStream::pair()?;
+        let bridge_fd = proxy.map(|_| child_end.as_raw_fd());
+        let plan = linux::Plan::new(spec, bridge_fd, work_dir, root.path())?;
         let labels = plan.labels();
         // Fail closed: running unconfined needs an explicit backend = "none".
         let child = build(plan).spawn().context(
             "linux sandbox unavailable (user namespaces disabled?); \
              use backend = \"container\" or, to run unisolated, backend = \"none\"",
         )?;
+        drop(child_end);
         isolation.extend(labels);
-        let k = Killer::for_child(&child);
-        Ok((child, k))
+        let Some(proxy) = proxy else {
+            let k = Killer::for_child(&child);
+            return Ok((child, k));
+        };
+        // The child sent the fd before exec, so this does not block.
+        let listener = std::net::TcpListener::from(linux::recv_fd(parent_end.as_raw_fd())?);
+        listener.set_nonblocking(true)?;
+        let task = tokio::spawn(bridge(tokio::net::TcpListener::from_std(listener)?, proxy));
+        // No pid means the child already exited; never build a group id from a sentinel.
+        let Some(pid) = child.id() else {
+            task.abort();
+            return Ok((child, Killer::None));
+        };
+        Ok((child, Killer::Bridged(pid as i32, task.abort_handle())))
+    }
+
+    /// Forwards connections from the in-namespace listener to the host egress proxy.
+    async fn bridge(listener: tokio::net::TcpListener, proxy: SocketAddr) {
+        while let Ok((mut client, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                if let Ok(mut upstream) = tokio::net::TcpStream::connect(proxy).await {
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                }
+            });
+        }
     }
 }
 
@@ -558,7 +613,8 @@ mod linux {
     }
 
     pub struct Plan {
-        new_net: bool,
+        /// Socket the child sends its in-namespace proxy listener over; `None` = no egress.
+        bridge: Option<libc::c_int>,
         uid_map: Vec<u8>,
         gid_map: Vec<u8>,
         root: CString,
@@ -573,7 +629,7 @@ mod linux {
         /// `root` is an empty host directory that becomes the sandbox's `/`.
         pub fn new(
             spec: &SandboxSpec,
-            new_net: bool,
+            bridge: Option<libc::c_int>,
             work_dir: &std::path::Path,
             root: &std::path::Path,
         ) -> Result<Self> {
@@ -602,7 +658,7 @@ mod linux {
             // Last, so it stays writable even under a read-only mount or /tmp.
             b.bind(work_dir, false)?;
             Ok(Self {
-                new_net,
+                bridge,
                 uid_map: format!("{uid} {uid} 1").into_bytes(),
                 gid_map: format!("{gid} {gid} 1").into_bytes(),
                 root: CString::new(root.as_os_str().as_bytes())?,
@@ -624,9 +680,14 @@ mod linux {
             ]
             .map(String::from)
             .to_vec();
-            if self.new_net {
-                l.push("linux:netns(no-network)".into());
-            }
+            l.push(
+                if self.bridge.is_some() {
+                    "linux:netns(proxy-bridge)"
+                } else {
+                    "linux:netns(no-network)"
+                }
+                .into(),
+            );
             if self.ro_mounts > 0 {
                 l.push(format!("linux:ro-binds({})", self.ro_mounts));
             }
@@ -643,17 +704,20 @@ mod linux {
         /// Runs in the forked child, before exec.
         pub fn enter(&self) -> io::Result<()> {
             let null = std::ptr::null::<libc::c_char>();
-            let mut flags =
-                libc::CLONE_NEWUSER | libc::CLONE_NEWNS | libc::CLONE_NEWIPC | libc::CLONE_NEWUTS;
-            if self.new_net {
-                flags |= libc::CLONE_NEWNET;
-            }
+            let flags = libc::CLONE_NEWUSER
+                | libc::CLONE_NEWNS
+                | libc::CLONE_NEWIPC
+                | libc::CLONE_NEWUTS
+                | libc::CLONE_NEWNET;
             let nodata = std::ptr::null();
             // SAFETY: single-threaded child after fork.
             check(unsafe { libc::unshare(flags) })?;
             write_file(c"/proc/self/setgroups", b"deny")?;
             write_file(c"/proc/self/uid_map", &self.uid_map)?;
             write_file(c"/proc/self/gid_map", &self.gid_map)?;
+            if let Some(sock) = self.bridge {
+                listen_in_netns(sock)?;
+            }
             // SAFETY: valid NUL-terminated paths or null where the kernel allows it.
             check(unsafe {
                 libc::mount(
@@ -767,6 +831,103 @@ mod linux {
         }
     }
 
+    /// Brings `lo` up, listens on the fixed proxy port and sends the listener fd to
+    /// the parent over `sock`. Runs in the forked child: raw syscalls only, no allocation.
+    fn listen_in_netns(sock: libc::c_int) -> io::Result<()> {
+        // SAFETY: plain syscalls on locals; `ifr` and `addr` are valid, zeroed-then-filled structs.
+        unsafe {
+            let ctl = libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
+            check(ctl)?;
+            let mut ifr: libc::ifreq = std::mem::zeroed();
+            for (d, s) in ifr.ifr_name.iter_mut().zip(b"lo") {
+                *d = *s as libc::c_char;
+            }
+            check(libc::ioctl(ctl, libc::SIOCGIFFLAGS as _, &mut ifr))?;
+            ifr.ifr_ifru.ifru_flags |= libc::IFF_UP as libc::c_short;
+            check(libc::ioctl(ctl, libc::SIOCSIFFLAGS as _, &mut ifr))?;
+            libc::close(ctl);
+
+            let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+            check(fd)?;
+            let mut addr: libc::sockaddr_in = std::mem::zeroed();
+            addr.sin_family = libc::AF_INET as libc::sa_family_t;
+            addr.sin_port = super::BRIDGE_PORT.to_be();
+            addr.sin_addr.s_addr = u32::from_ne_bytes([127, 0, 0, 1]);
+            check(libc::bind(
+                fd,
+                (&raw const addr).cast(),
+                size_of::<libc::sockaddr_in>() as libc::socklen_t,
+            ))?;
+            check(libc::listen(fd, 128))?;
+            let sent = send_fd(sock, fd);
+            libc::close(fd);
+            sent
+        }
+    }
+
+    /// Room for one `SCM_RIGHTS` fd, 8-byte aligned.
+    type CmsgBuf = [u64; 4];
+
+    /// # Safety
+    /// `sock` and `fd` must be open descriptors.
+    unsafe fn send_fd(sock: libc::c_int, fd: libc::c_int) -> io::Result<()> {
+        // SAFETY: the message, iovec and control buffer outlive the sendmsg call.
+        unsafe {
+            let mut byte = 0u8;
+            let mut iov = libc::iovec {
+                iov_base: (&raw mut byte).cast(),
+                iov_len: 1,
+            };
+            let mut buf: CmsgBuf = [0; 4];
+            let mut msg: libc::msghdr = std::mem::zeroed();
+            msg.msg_iov = &mut iov;
+            msg.msg_iovlen = 1;
+            msg.msg_control = buf.as_mut_ptr().cast();
+            msg.msg_controllen = libc::CMSG_SPACE(size_of::<libc::c_int>() as u32) as _;
+            let c = libc::CMSG_FIRSTHDR(&msg);
+            (*c).cmsg_level = libc::SOL_SOCKET;
+            (*c).cmsg_type = libc::SCM_RIGHTS;
+            (*c).cmsg_len = libc::CMSG_LEN(size_of::<libc::c_int>() as u32) as _;
+            std::ptr::copy_nonoverlapping(&fd, libc::CMSG_DATA(c).cast::<libc::c_int>(), 1);
+            if libc::sendmsg(sock, &msg, 0) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        }
+    }
+
+    /// Receives the listener fd the child sent with `send_fd`.
+    pub fn recv_fd(sock: libc::c_int) -> io::Result<std::os::fd::OwnedFd> {
+        use std::os::fd::FromRawFd;
+        // SAFETY: as in `send_fd`; the received fd is ours alone, so wrapping it is sound.
+        unsafe {
+            let mut byte = 0u8;
+            let mut iov = libc::iovec {
+                iov_base: (&raw mut byte).cast(),
+                iov_len: 1,
+            };
+            let mut buf: CmsgBuf = [0; 4];
+            let mut msg: libc::msghdr = std::mem::zeroed();
+            msg.msg_iov = &mut iov;
+            msg.msg_iovlen = 1;
+            msg.msg_control = buf.as_mut_ptr().cast();
+            msg.msg_controllen = libc::CMSG_SPACE(size_of::<libc::c_int>() as u32) as _;
+            if libc::recvmsg(sock, &mut msg, libc::MSG_CMSG_CLOEXEC) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let c = libc::CMSG_FIRSTHDR(&msg);
+            if c.is_null()
+                || (*c).cmsg_level != libc::SOL_SOCKET
+                || (*c).cmsg_type != libc::SCM_RIGHTS
+            {
+                return Err(io::Error::other("sandbox did not send its proxy listener"));
+            }
+            let mut fd: libc::c_int = -1;
+            std::ptr::copy_nonoverlapping(libc::CMSG_DATA(c).cast::<libc::c_int>(), &mut fd, 1);
+            Ok(std::os::fd::OwnedFd::from_raw_fd(fd))
+        }
+    }
+
     fn check(ret: libc::c_int) -> io::Result<()> {
         if ret == -1 {
             Err(io::Error::last_os_error())
@@ -802,6 +963,8 @@ mod linux {
         const AUDIT_ARCH: u32 = 0xC000_00B7;
         const LD_W_ABS: u16 = 0x20;
         const JEQ_K: u16 = 0x15;
+        #[cfg(target_arch = "x86_64")]
+        const JSET_K: u16 = 0x45;
         const RET_K: u16 = 0x06;
         const ALLOW: u32 = 0x7fff_0000;
         const ERRNO_EPERM: u32 = 0x0005_0000 | 1;
@@ -833,6 +996,13 @@ mod linux {
             ins(RET_K, 0, 0, ALLOW),
             ins(LD_W_ABS, 0, 0, 0), // seccomp_data.nr
         ];
+        // x32 syscalls share AUDIT_ARCH_X86_64 but carry bit 30 in the number, so the
+        // denylist below would miss them.
+        #[cfg(target_arch = "x86_64")]
+        {
+            f.push(ins(JSET_K, 0, 1, 0x4000_0000));
+            f.push(ins(RET_K, 0, 0, ERRNO_EPERM));
+        }
         for nr in denied {
             f.push(ins(JEQ_K, 0, 1, nr as u32));
             f.push(ins(RET_K, 0, 0, ERRNO_EPERM));
@@ -914,16 +1084,19 @@ mod native {
         let mut cmd = Command::new(program);
         cmd.args(args);
         configure(&mut cmd, Some(env), work_dir, mode);
+        // Created suspended and resumed only once it is in the job, so nothing it
+        // starts can escape the memory/process limits or kill-on-close.
+        cmd.creation_flags(win::CREATE_SUSPENDED);
         let child = cmd.spawn().with_context(|| format!("starting {program}"))?;
-        // shortcut: the process is assigned right after creation, so a child it
-        // spawns within the first instant escapes the job; spawn suspended to close the gap.
+        let handle = child
+            .raw_handle()
+            .ok_or_else(|| anyhow::anyhow!("no process handle"))?;
         let assigned = job.and_then(|j| {
-            let handle = child
-                .raw_handle()
-                .ok_or_else(|| std::io::Error::other("no handle"))?;
             j.assign(handle)?;
             Ok(j)
         });
+        // On failure the child is dropped (kill_on_drop) while still suspended.
+        win::resume(handle).context("resuming sandboxed process")?;
         if !spec.ro_mounts.is_empty() {
             isolation.push("windows:ro-mounts-unenforced".into());
         }
@@ -959,6 +1132,22 @@ mod win {
         JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
         JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
     };
+
+    pub const CREATE_SUSPENDED: u32 = 0x0000_0004;
+
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtResumeProcess(process: HANDLE) -> i32;
+    }
+
+    pub fn resume(process: std::os::windows::io::RawHandle) -> io::Result<()> {
+        // SAFETY: the handle comes from a live child with full access rights.
+        let status = unsafe { NtResumeProcess(process as HANDLE) };
+        if status < 0 {
+            return Err(io::Error::other(format!("NtResumeProcess: {status:#x}")));
+        }
+        Ok(())
+    }
 
     pub struct Job(HANDLE);
 
@@ -1082,6 +1271,52 @@ mod tests {
             out.isolation
                 .iter()
                 .any(|l| l.starts_with("linux:pivot-root"))
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn netns_blocks_direct_connections_but_bridges_the_proxy() {
+        use tokio::io::AsyncWriteExt;
+        if spec().backend == Backend::Unconfined {
+            assert!(
+                std::env::var_os("OXCAGE_REQUIRE_USERNS").is_none_or(|v| v.is_empty()),
+                "OXCAGE_REQUIRE_USERNS is set but unprivileged user namespaces are unavailable"
+            );
+            return;
+        }
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = server.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = server.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = s.read(&mut buf).await;
+                    let _ = s.write_all(b"HTTP/1.0 200 OK\r\n\r\nbridge-ok").await;
+                });
+            }
+        });
+        // The host listener is unreachable directly (own netns) but reachable through the proxy.
+        let script = format!(
+            "if (exec 3<>/dev/tcp/127.0.0.1/{port}) 2>/dev/null; then echo DIRECT-OK; fi; \
+             exec 3<>/dev/tcp/127.0.0.1/{BRIDGE_PORT}; \
+             printf 'GET http://127.0.0.1:{port}/ HTTP/1.0\\r\\nHost: 127.0.0.1\\r\\n\\r\\n' >&3; \
+             cat <&3"
+        );
+        let spec = SandboxSpec {
+            allow_net_hosts: vec!["127.0.0.1".into()],
+            ..spec()
+        };
+        let argv = vec!["bash".to_string(), "-c".to_string(), script];
+        let out = run(&spec, &argv, StdioMode::Capture, &AuditLogger::disabled())
+            .await
+            .unwrap();
+        assert!(out.stdout.contains("bridge-ok"), "{out:?}");
+        assert!(!out.stdout.contains("DIRECT-OK"), "{out:?}");
+        assert!(
+            out.isolation
+                .iter()
+                .any(|l| l == "linux:netns(proxy-bridge)")
         );
     }
 
