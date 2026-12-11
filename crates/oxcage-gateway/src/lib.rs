@@ -1,5 +1,7 @@
 //! HTTP gateway: OpenAI-compatible LLM proxy plus MCP policy firewall.
 
+pub mod approvals;
+pub mod cache;
 pub mod llm_proxy;
 pub mod mcp_firewall;
 pub mod metrics;
@@ -18,10 +20,13 @@ use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use oxcage_core::injection::Scanner;
 use oxcage_core::{AuditLogger, BudgetTracker, Config, RateLimiter, Redactor};
 use serde_json::{Map, json};
 use tokio::net::TcpListener;
 
+use crate::approvals::Approvals;
+use crate::cache::Cache;
 use crate::metrics::{Metrics, gauge};
 use crate::pins::Pins;
 use crate::resilience::Breaker;
@@ -31,7 +36,9 @@ use crate::resilience::Breaker;
 pub struct Live {
     pub cfg: Config,
     pub redactor: Redactor,
+    pub scanner: Scanner,
     clients: Vec<(String, String)>,
+    admin_key: Option<String>,
 }
 
 impl Live {
@@ -44,9 +51,20 @@ impl Live {
                 .with_context(|| format!("gateway client key env {} is not set", c.key_env))?;
             clients.push((key, c.budget_key.clone()));
         }
+        let admin_key = match cfg.gateway.admin_key_env.trim() {
+            "" => None,
+            name => Some(
+                std::env::var(name)
+                    .ok()
+                    .filter(|k| !k.is_empty())
+                    .with_context(|| format!("gateway.admin_key_env {name} is not set"))?,
+            ),
+        };
         Ok(Self {
             redactor: Redactor::new(&cfg.redaction)?,
+            scanner: Scanner::new(&cfg.mcp.scan_patterns)?,
             clients,
+            admin_key,
             cfg,
         })
     }
@@ -59,6 +77,8 @@ pub struct AppState {
     pub breaker: Breaker,
     pub metrics: Metrics,
     pub pins: Pins,
+    pub approvals: Approvals,
+    pub cache: Cache,
     pub audit: AuditLogger,
     pub http: reqwest::Client,
     /// Set by `oxcage up`: MCP sandbox tools run locally instead of being refused.
@@ -82,6 +102,8 @@ impl AppState {
             breaker: Breaker::default(),
             metrics: Metrics::default(),
             pins: Pins::default(),
+            approvals: Approvals::default(),
+            cache: Cache::default(),
             sandbox_tools,
             live: RwLock::new(Arc::new(live)),
         }))
@@ -229,6 +251,11 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/chat/completions", post(llm_proxy::chat_completions))
         .route("/v1/responses", post(llm_proxy::responses))
         .route("/v1/embeddings", post(llm_proxy::embeddings))
+        .route("/v1/messages", post(llm_proxy::messages))
+        .route("/v1/models", get(models))
+        .route("/admin/approvals", get(approvals_list))
+        .route("/admin/approvals/{id}/approve", post(approve))
+        .route("/admin/approvals/{id}/deny", post(deny))
         .route("/mcp", post(mcp_firewall::handle))
         .layer(DefaultBodyLimit::max(32 * 1024 * 1024))
         .with_state(state)
@@ -309,4 +336,90 @@ pub async fn serve(cfg: Config, sandbox_tools: bool, reload_from: Option<PathBuf
         .await?;
     state.budget.flush()?;
     Ok(())
+}
+
+/// Concrete model names the configuration can serve. Glob patterns (`gpt-*`) cannot be
+/// listed, so a provider that only has patterns contributes nothing.
+async fn models(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(r) = st.authorize(&headers) {
+        return r;
+    }
+    let live = st.live();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut data = Vec::new();
+    for p in &live.cfg.providers {
+        for m in p.models.iter().filter(|m| !m.contains('*')) {
+            if seen.insert(m.clone()) {
+                data.push(json!({"id": m, "object": "model", "created": 0, "owned_by": p.name}));
+            }
+        }
+    }
+    axum::Json(json!({"object": "list", "data": data})).into_response()
+}
+
+fn admin_check(st: &AppState, headers: &HeaderMap) -> Result<(), Response> {
+    let live = st.live();
+    let Some(key) = &live.admin_key else {
+        return Err(error_response(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "approvals are not enabled",
+        ));
+    };
+    let presented = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .unwrap_or("");
+    if constant_time_eq(key.as_bytes(), presented.as_bytes()) {
+        Ok(())
+    } else {
+        Err(error_response(
+            StatusCode::UNAUTHORIZED,
+            "authentication_error",
+            "missing or wrong admin key",
+        ))
+    }
+}
+
+async fn approvals_list(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(r) = admin_check(&st, &headers) {
+        return r;
+    }
+    axum::Json(json!({"pending": st.approvals.list()})).into_response()
+}
+
+fn settle(st: &AppState, headers: &HeaderMap, id: &str, approve: bool) -> Response {
+    if let Err(r) = admin_check(st, headers) {
+        return r;
+    }
+    if !st.approvals.decide(id, approve) {
+        return error_response(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "no pending approval with that id",
+        );
+    }
+    st.audit.log(
+        "mcp_approval",
+        json!({"id": id, "decision": if approve { "approved" } else { "denied" }}),
+    );
+    axum::Json(json!({"id": id, "decision": if approve { "approved" } else { "denied" }}))
+        .into_response()
+}
+
+async fn approve(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+    settle(&st, &headers, &id, true)
+}
+
+async fn deny(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+    settle(&st, &headers, &id, false)
 }

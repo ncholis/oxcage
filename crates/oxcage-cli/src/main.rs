@@ -67,6 +67,23 @@ enum Cmd {
         #[arg(long)]
         verify: bool,
     },
+    /// List, approve or deny MCP calls waiting for an operator (needs gateway.admin_key_env).
+    Approvals {
+        #[command(subcommand)]
+        command: Option<ApprovalCmd>,
+    },
+}
+
+#[derive(Subcommand)]
+enum ApprovalCmd {
+    /// Show pending approvals (the default).
+    List,
+    Approve {
+        id: String,
+    },
+    Deny {
+        id: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -175,6 +192,9 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
         Cmd::Sandbox {
             command: SandboxCmd::Run(args),
         } => return sandbox_run(&cli.config, args).await,
+        Cmd::Approvals { command } => {
+            approvals(&cli.config, command.unwrap_or(ApprovalCmd::List)).await?
+        }
         Cmd::Audit {
             kind,
             tail,
@@ -224,6 +244,56 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+async fn approvals(config: &Path, cmd: ApprovalCmd) -> Result<()> {
+    let cfg = load_config(config)?;
+    let var = cfg.gateway.admin_key_env.trim();
+    if var.is_empty() {
+        bail!("gateway.admin_key_env is not set in the config");
+    }
+    let key =
+        std::env::var(var).with_context(|| format!("environment variable {var} is not set"))?;
+    let base = format!("http://{}/admin/approvals", cfg.gateway.listen);
+    let client = reqwest::Client::new();
+    let req = match &cmd {
+        ApprovalCmd::List => client.get(&base),
+        ApprovalCmd::Approve { id } => client.post(format!("{base}/{id}/approve")),
+        ApprovalCmd::Deny { id } => client.post(format!("{base}/{id}/deny")),
+    };
+    let resp = req
+        .bearer_auth(key)
+        .send()
+        .await
+        .context("is the gateway running?")?;
+    let status = resp.status();
+    let body: serde_json::Value = resp.json().await.unwrap_or_default();
+    if !status.is_success() {
+        bail!(
+            "{status}: {}",
+            body["error"]["message"]
+                .as_str()
+                .unwrap_or("request failed")
+        );
+    }
+    match cmd {
+        ApprovalCmd::List => {
+            let pending = body["pending"].as_array().cloned().unwrap_or_default();
+            if pending.is_empty() {
+                println!("nothing pending");
+            }
+            for p in pending {
+                println!(
+                    "{}  {}  {}",
+                    p["id"].as_str().unwrap_or(""),
+                    p["tool"].as_str().unwrap_or(""),
+                    p["arguments"].as_str().unwrap_or("")
+                );
+            }
+        }
+        _ => println!("{}", body["decision"].as_str().unwrap_or("done")),
+    }
+    Ok(())
 }
 
 async fn serve(config: &Path, listen: Option<String>, sandbox_tools: bool) -> Result<()> {

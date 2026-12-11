@@ -818,6 +818,7 @@ dependencies = [
  "oxcage-core",
  "oxcage-gateway",
  "oxcage-sandbox",
+ "reqwest",
  "serde_json",
  "tokio",
  "tracing-subscriber",

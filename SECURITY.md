@@ -15,7 +15,7 @@ host, the operator and the config file are trusted.
 | Area | Protection | Where it is enforced |
 |------|------------|----------------------|
 | LLM traffic | PII and secrets replaced by placeholders before any provider sees them; originals restored in the response | Gateway, regex detectors |
-| MCP | Tool allow/deny globs, argument rules (`[[mcp.rules]]`), pinned tool definitions (`mcp.pin_file`) | Gateway |
+| MCP | Tool allow/deny globs, argument rules (`[[mcp.rules]]`), pinned tool definitions (`mcp.pin_file`), operator approval for risky tools (`mcp.require_approval`), heuristic injection scan of tool definitions and results (`mcp.scan`) | Gateway |
 | Spend | Token and USD budgets, requests per minute, per key | Gateway, in memory (optionally saved to `budget.state_file`) |
 | Sandbox filesystem | Linux: `pivot_root` into a minimal root (workdir, `/tmp`, read-only system dirs). macOS: Seatbelt write and credential-directory rules. Windows: none beyond an ephemeral workdir | Kernel (Linux, macOS) |
 | Sandbox network | Linux: private network namespace; the only route out is a bridge to the egress allowlist proxy. macOS: Seatbelt allows only the proxy port. Windows: proxy variables only, so a client that ignores them is not stopped | Kernel (Linux, macOS) |
@@ -36,6 +36,9 @@ actually applied.
   tool that interprets its arguments differently from the rule can still be
   abused. Pinning is trust-on-first-use: a tool that is malicious from the first
   listing is pinned as is.
+- **The injection scan is a tripwire.** It matches common English phrasings (ignore previous instructions, `<IMPORTANT>`, hidden characters, exfiltration verbs). A paraphrase, another language or text split across fields passes. Treat a hit as a signal; do not rely on a miss.
+- **Approvals protect only if the agent cannot reach the admin key.** `gateway.admin_key_env` must live in the operator's environment, not the agent's. An approval binds the tool name and exact arguments, is single use and expires after 10 minutes; it does not judge what the tool does.
+- **The response cache keys on the redacted request and the budget key.** Responses are stored in memory as the provider sent them (placeholders, not original values). It is off by default.
 - **The audit hash chain detects edits and removals in the middle of a log.** It
   does not detect truncation at the tail or replacement of the whole file; ship the
   log somewhere the agent host cannot write if that matters.

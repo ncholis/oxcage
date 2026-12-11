@@ -37,6 +37,7 @@ oxcage is one native binary that sits between AI agents and everything they touc
 | Built-in PII and secret redaction | external guardrail (e.g. Presidio) | none             | built in, reversible        |
 | MCP tool firewall                 | MCP proxying in recent releases, separate policy setup | none | allow/deny + audit per call |
 | Deployment                        | Python service or gateway cluster | daemon + images   | single native binary        |
+| Where it is weaker                 | broad provider and plugin coverage | stronger isolation (VM, kernel boundary) | no Windows filesystem or network isolation, no stdio MCP upstream, heuristic injection scan; see SECURITY.md |
 
 The setup overhead figure is measured: `oxcage sandbox run -- cmd /C exit 0` reports 53 ms against 48 ms for the bare command on Windows 11.
 
@@ -64,6 +65,14 @@ From source:
 
 ```sh
 cargo install oxcage-cli --locked
+```
+
+### Verifying releases
+
+Each release archive has a `.sha256` file and a GitHub build-provenance attestation. Check where it came from with the GitHub CLI:
+
+```sh
+gh attestation verify oxcage-x86_64-unknown-linux-gnu.tar.gz --repo ncholis/oxcage
 ```
 
 Archives and `.sha256` files for every target are on [GitHub Releases](https://github.com/ncholis/oxcage/releases). Pin a version with `OXCAGE_VERSION=v0.1.0` for either installer.
@@ -116,6 +125,8 @@ oxcage audit --kind mcp_tool_call -n 20
 | `gateway.listen` | `127.0.0.1:8787` | Bind address. Non-loopback requires `[[gateway.clients]]`. |
 | `gateway.request_timeout_secs` | `300` | Limit per upstream call, streamed body included. |
 | `[[gateway.clients]]` `key_env`, `budget_key` | none | Client keys (from env) and the budget each is charged to. Without clients the `x-oxcage-budget-key` header picks the budget. |
+| `gateway.admin_key_env` | empty | Environment variable holding the key for `/admin/*`; required with `mcp.require_approval`. |
+| `cache.enabled`, `cache.ttl_secs`, `cache.max_entries` | `false`, `300`, `1000` | Reuse the response to an identical non-streaming request with `temperature` 0, per budget key. Hits carry `x-oxcage-cache: hit`. |
 | `audit.path` | `oxcage-audit.jsonl` | Append-only log; empty disables it. |
 | `audit.max_bytes`, `audit.keep_files` | `0`, `5` | Rotate to `path.1` .. `path.N` once the file would pass `max_bytes` (`0` = never). Records are hash-chained across rotations; `oxcage audit --verify` checks the chain. |
 | `redaction.enabled` | `true` | Scrub request bodies before they leave. |
@@ -137,11 +148,14 @@ oxcage audit --kind mcp_tool_call -n 20
 | `mcp.default_action` | `deny` | For tools matching neither list. |
 | `[[mcp.rules]]` `tool`, `arg`, `allow_match`, `deny_match`, `max_len` | none | Argument checks for calls the lists allow. Every string under `arg` (`a.b` reaches into objects) must match an `allow_match` glob, match no `deny_match` glob and fit `max_len`. A missing argument skips the rule. |
 | `mcp.pin_file` | empty | Pins each upstream tool's description and schema on first sight. A tool that changes later is hidden and refused until its entry is removed from the file. |
+| `mcp.require_approval` | none | Tool globs whose calls need an operator. The first call is refused with an approval id; after `oxcage approvals approve <id>` an identical retry passes once. Needs `gateway.admin_key_env`. |
+| `mcp.scan`, `[[mcp.scan_patterns]]` `name`, `pattern` | `warn` | Heuristic prompt-injection scan of upstream tool definitions and results (`off`, `warn` audits only, `block` hides the tool or withholds the result). A tripwire for blunt phrasings and hidden characters, not a guarantee. |
 | `mcp.sandbox_tools` | `["oxcage_exec"]` | Executed locally under `oxcage up`, refused under `oxcage gateway`. |
 | `sandbox.profiles.<name>` | `default` | `work_dir`, `ro_mounts`, `allow_net_hosts`, `env_allowlist`, `env`, `timeout_secs` (60), `max_memory_mb` (2048), `max_processes` (64), `backend` (`auto`, `native`, `container`, `none`), `container_runtime`, `container_image`, `credentials`. |
 
 ## Operations
 
+- `POST /v1/messages` is the Anthropic Messages API, served only by providers of kind `anthropic`, with the same redaction, budgets and audit. `GET /v1/models` lists the concrete model names in `[[providers]]` (glob patterns cannot be listed).
 - `POST /v1/embeddings` is proxied like chat completions (redaction, routing, budgets). Anthropic providers are skipped for it.
 - `GET /usage`: tokens, USD, requests and limits per budget key. With client keys configured a caller sees only its own.
 - `GET /metrics`: Prometheus text format: requests, latency sum and count, tokens, cost, redactions, upstream failures, rate-limit and budget denials, MCP decisions, open circuits. Needs a client key when `[[gateway.clients]]` is set.
@@ -179,6 +193,7 @@ oxcage [-c oxcage.toml] <command>
           --backend auto|native|container|none
       -v, --verbose                 print applied isolation layers
   audit [--kind KIND] [-n N] [--json] [--file PATH] [--verify]
+  approvals [list|approve ID|deny ID]   handle MCP calls waiting for an operator
 ```
 
 `OXCAGE_CONFIG` overrides the config path. `RUST_LOG=debug` raises log verbosity.
@@ -195,6 +210,11 @@ oxcage [-c oxcage.toml] <command>
 ```sh
 cargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings && cargo test --workspace
 ```
+
+## More
+
+- [Integrations](docs/integrations.md): OpenAI SDKs, Claude Code, Cursor, LangChain, MCP clients, approvals.
+- [Deployment](docs/deployment.md): systemd, container, TLS, Prometheus.
 
 ## Security
 

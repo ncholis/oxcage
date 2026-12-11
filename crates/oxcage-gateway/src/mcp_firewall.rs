@@ -9,10 +9,11 @@ use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
-use oxcage_core::config::{McpConfig, PolicyAction, glob_match};
+use oxcage_core::config::{McpConfig, PolicyAction, ScanMode, glob_match};
 use oxcage_sandbox::{StdioMode, run};
 use serde_json::{Value, json};
 
+use crate::approvals::Gate;
 use crate::{AppState, next_request_id};
 
 const PROTOCOL_VERSION: &str = "2025-06-18";
@@ -160,6 +161,32 @@ pub async fn handle(State(st): State<Arc<AppState>>, headers: HeaderMap, body: B
                 decision = Decision::Deny("definition changed since it was pinned".into());
             }
         }
+        if !matches!(decision, Decision::Deny(_))
+            && live
+                .cfg
+                .mcp
+                .require_approval
+                .iter()
+                .any(|p| glob_match(p, tool))
+        {
+            match st.approvals.gate(tool, &msg["params"]["arguments"]) {
+                Gate::Allowed => {}
+                Gate::Pending { id, new } => {
+                    if new {
+                        st.audit.log(
+                            "mcp_approval_requested",
+                            json!({"id": id, "tool": tool, "budget_key": key}),
+                        );
+                    }
+                    decision = Decision::Deny(format!(
+                        "needs operator approval (id {id}): run `oxcage approvals approve {id}`, then retry the same call"
+                    ));
+                }
+                Gate::Denied(id) => {
+                    decision = Decision::Deny(format!("approval {id} was denied by the operator"));
+                }
+            }
+        }
         let request_id = next_request_id();
         let (label, reason) = match &decision {
             Decision::Allow => ("allow", None),
@@ -191,7 +218,12 @@ pub async fn handle(State(st): State<Arc<AppState>>, headers: HeaderMap, body: B
     if upstream.is_empty() {
         return local_server(&st, id, &method);
     }
-    forward(&st, upstream, &headers, body, id, &method).await
+    let call_tool = if method == "tools/call" {
+        msg["params"]["name"].as_str().unwrap_or_default()
+    } else {
+        ""
+    };
+    forward(&st, upstream, &headers, body, id, &method, call_tool).await
 }
 
 /// Minimal MCP server used when no upstream is configured: serves the sandbox tools only.
@@ -215,6 +247,32 @@ fn local_server(st: &AppState, id: Option<Value>, method: &str) -> Response {
     }
 }
 
+/// Scans `value` unless scanning is off; audits and counts any hit. True when something matched.
+fn scan_hit(st: &AppState, live: &crate::Live, place: &str, tool: &str, value: &Value) -> bool {
+    if live.cfg.mcp.scan == ScanMode::Off {
+        return false;
+    }
+    let hits = live.scanner.scan_json(value);
+    if hits.is_empty() {
+        return false;
+    }
+    let action = if live.cfg.mcp.scan == ScanMode::Block {
+        "block"
+    } else {
+        "warn"
+    };
+    st.metrics.add(
+        "oxcage_mcp_injection_total",
+        &[("where", place), ("action", action)],
+        1.0,
+    );
+    st.audit.log(
+        "mcp_injection",
+        json!({"where": place, "tool": tool, "matches": hits, "action": action}),
+    );
+    true
+}
+
 async fn forward(
     st: &AppState,
     upstream: &str,
@@ -222,6 +280,7 @@ async fn forward(
     body: Bytes,
     id: Option<Value>,
     method: &str,
+    call_tool: &str,
 ) -> Response {
     let accept = headers
         .get(header::ACCEPT)
@@ -281,8 +340,10 @@ async fn forward(
                     }
                     tools.retain(|t| {
                         let name = t["name"].as_str().unwrap_or_default();
+                        let flagged = scan_hit(st, &live, "tool_definition", name, t);
                         decide(&live.cfg.mcp, false, name) == Decision::Allow
                             && !changed.iter().any(|c| c == name)
+                            && !(flagged && live.cfg.mcp.scan == ScanMode::Block)
                     });
                     tools.extend(local_tools(st));
                 }
@@ -290,6 +351,19 @@ async fn forward(
             }
             Err(_) => Body::from(bytes),
         }
+    } else if method == "tools/call" && is_json && st.live().cfg.mcp.scan != ScanMode::Off {
+        let live = st.live();
+        let bytes = resp.bytes().await.unwrap_or_default();
+        let flagged = serde_json::from_slice::<Value>(&bytes)
+            .is_ok_and(|v| scan_hit(st, &live, "tool_result", call_tool, &v["result"]));
+        if flagged && live.cfg.mcp.scan == ScanMode::Block {
+            return rpc_error(
+                id.unwrap_or(Value::Null),
+                -32005,
+                &format!("oxcage: result of '{call_tool}' withheld: possible prompt injection"),
+            );
+        }
+        Body::from(bytes)
     } else {
         Body::from_stream(resp.bytes_stream())
     };

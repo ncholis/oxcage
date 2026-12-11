@@ -4,6 +4,7 @@
 pub mod audit;
 pub mod budget;
 pub mod config;
+pub mod injection;
 pub mod ratelimit;
 pub mod redactor;
 

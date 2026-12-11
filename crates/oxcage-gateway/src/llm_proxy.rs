@@ -23,6 +23,7 @@ enum Endpoint {
     Chat,
     Responses,
     Embeddings,
+    Messages,
 }
 
 pub async fn chat_completions(
@@ -39,6 +40,15 @@ pub async fn responses(
     body: Bytes,
 ) -> Response {
     proxy(st, headers, body, Endpoint::Responses).await
+}
+
+/// Anthropic-native `/v1/messages`, served only by providers of kind `anthropic`.
+pub async fn messages(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    proxy(st, headers, body, Endpoint::Messages).await
 }
 
 pub async fn embeddings(
@@ -65,6 +75,7 @@ fn candidates<'a>(cfg: &'a Config, model: &str, ep: Endpoint) -> Vec<(&'a Provid
         Endpoint::Chat => true,
         Endpoint::Responses => p.supports_responses(),
         Endpoint::Embeddings => p.supports_embeddings(),
+        Endpoint::Messages => p.supports_messages(),
     };
 
     let mut out = Vec::new();
@@ -165,6 +176,46 @@ async fn proxy(st: Arc<AppState>, headers: HeaderMap, body: Bytes, ep: Endpoint)
         req["stream_options"]["include_usage"] = Value::Bool(true);
     }
 
+    // Only deterministic requests are cached: non-streaming with an explicit temperature of 0.
+    let cache = &live.cfg.cache;
+    let cache_key = (cache.enabled && !stream && req["temperature"].as_f64() == Some(0.0))
+        .then(|| oxcage_core::audit::sha256_hex(format!("{key}\n{}", req).as_bytes()));
+    if let Some(ck) = &cache_key
+        && let Some(cached) = st.cache.get(ck, Duration::from_secs(cache.ttl_secs))
+    {
+        let done = Completion {
+            st: st.clone(),
+            request_id,
+            key,
+            provider: "cache".into(),
+            model,
+            prices: (0.0, 0.0),
+            status: 200,
+            fallback_from: Vec::new(),
+            redactions: serde_json::to_value(vault.counts()).unwrap_or_default(),
+            started,
+            rehydrate_enabled: live.cfg.redaction.rehydrate_responses,
+            cache_key: None,
+        };
+        let mut body = cached;
+        if done.rehydrate_enabled
+            && !vault.is_empty()
+            && let Ok(mut v) = serde_json::from_slice::<Value>(&body)
+        {
+            vault.rehydrate_json(&mut v);
+            body = Bytes::from(v.to_string());
+        }
+        done.finish(None, false);
+        let mut out = Response::new(Body::from(body));
+        out.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        out.headers_mut()
+            .insert("x-oxcage-cache", HeaderValue::from_static("hit"));
+        return out;
+    }
+
     let routes = candidates(&live.cfg, &model, ep);
     if routes.is_empty() {
         return error_response(
@@ -177,6 +228,7 @@ async fn proxy(st: Arc<AppState>, headers: HeaderMap, body: Bytes, ep: Endpoint)
         Endpoint::Chat => "chat/completions",
         Endpoint::Responses => "responses",
         Endpoint::Embeddings => "embeddings",
+        Endpoint::Messages => "messages",
     };
     let timeout = Duration::from_secs(live.cfg.gateway.request_timeout_secs.max(1));
     let routing = &live.cfg.routing;
@@ -197,7 +249,16 @@ async fn proxy(st: Arc<AppState>, headers: HeaderMap, body: Bytes, ep: Endpoint)
         let sent = loop {
             let mut rb = st.http.post(&url).json(&req).timeout(timeout);
             if let Some(k) = provider.api_key() {
-                rb = rb.bearer_auth(k);
+                rb = if ep == Endpoint::Messages {
+                    let version = headers
+                        .get("anthropic-version")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("2023-06-01");
+                    rb.header("x-api-key", k)
+                        .header("anthropic-version", version)
+                } else {
+                    rb.bearer_auth(k)
+                };
             }
             let r = rb.send().await;
             let bad = match &r {
@@ -252,6 +313,7 @@ async fn proxy(st: Arc<AppState>, headers: HeaderMap, body: Bytes, ep: Endpoint)
                     redactions: serde_json::to_value(vault.counts()).unwrap_or_default(),
                     started,
                     rehydrate_enabled: live.cfg.redaction.rehydrate_responses,
+                    cache_key: cache_key.clone(),
                 };
                 return relay(resp, vault, done).await;
             }
@@ -303,6 +365,8 @@ struct Completion {
     redactions: Value,
     started: Instant,
     rehydrate_enabled: bool,
+    /// Where to store a successful buffered response, when caching applies.
+    cache_key: Option<String>,
 }
 
 impl Completion {
@@ -359,7 +423,8 @@ fn usage_of(v: &Value) -> Option<(u64, u64)> {
     let u = v
         .get("usage")
         .filter(|u| u.is_object())
-        .or_else(|| v.get("response")?.get("usage"))?;
+        .or_else(|| v.get("response")?.get("usage"))
+        .or_else(|| v.get("message")?.get("usage"))?;
     let field = |a: &str, b: &str| u[a].as_u64().or(u[b].as_u64()).unwrap_or(0);
     Some((
         field("prompt_tokens", "input_tokens"),
@@ -400,6 +465,17 @@ async fn relay(resp: reqwest::Response, vault: Vault, done: Completion) -> Respo
                 return error_response(StatusCode::BAD_GATEWAY, "upstream_error", &e.to_string());
             }
         };
+        if let Some(ck) = &done.cache_key
+            && status.is_success()
+        {
+            let c = &done.st.live().cfg.cache;
+            done.st.cache.put(
+                ck.clone(),
+                bytes.clone(),
+                Duration::from_secs(c.ttl_secs),
+                c.max_entries,
+            );
+        }
         let parsed: Option<Value> = serde_json::from_slice(&bytes).ok();
         done.finish(parsed.as_ref().and_then(usage_of), false);
         match parsed {
@@ -505,7 +581,8 @@ impl SseTap {
             let data = body.strip_prefix("data:").map(str::trim_start);
             if let Some(mut v) = data.and_then(|d| serde_json::from_str::<Value>(d).ok()) {
                 if let Some(u) = usage_of(&v) {
-                    self.usage = Some(u);
+                    // Anthropic reports input tokens in message_start and output in message_delta.
+                    self.usage = Some(self.usage.map_or(u, |(i, o)| (u.0.max(i), u.1.max(o))));
                 }
                 if self.rehydrate {
                     self.hold_back(&mut v);

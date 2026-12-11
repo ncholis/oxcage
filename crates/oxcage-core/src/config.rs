@@ -19,6 +19,7 @@ pub struct Config {
     pub providers: Vec<ProviderConfig>,
     pub routing: RoutingConfig,
     pub budget: BudgetConfig,
+    pub cache: CacheConfig,
     pub mcp: McpConfig,
     pub sandbox: SandboxConfig,
 }
@@ -51,6 +52,11 @@ impl Config {
                 bail!("routing.fallback names unknown provider '{name}'");
             }
         }
+        if !self.mcp.require_approval.is_empty() && self.gateway.admin_key_env.is_empty() {
+            bail!(
+                "mcp.require_approval needs gateway.admin_key_env, or the agent could approve its own calls"
+            );
+        }
         if !self
             .sandbox
             .profiles
@@ -82,6 +88,9 @@ pub struct GatewayConfig {
     /// When non-empty, every request must carry one of these keys as a bearer token.
     pub clients: Vec<ClientKey>,
     pub request_timeout_secs: u64,
+    /// Environment variable holding the key for `/admin/*` (MCP approvals). Required when
+    /// `mcp.require_approval` is set, so the agent cannot approve its own calls.
+    pub admin_key_env: String,
 }
 
 impl Default for GatewayConfig {
@@ -90,6 +99,7 @@ impl Default for GatewayConfig {
             listen: "127.0.0.1:8787".into(),
             clients: Vec::new(),
             request_timeout_secs: 300,
+            admin_key_env: String::new(),
         }
     }
 }
@@ -208,6 +218,11 @@ impl ProviderConfig {
         self.models.is_empty() || self.models.iter().any(|p| glob_match(p, model))
     }
 
+    /// Only Anthropic serves the native `/v1/messages` API.
+    pub fn supports_messages(&self) -> bool {
+        self.kind == ProviderKind::Anthropic
+    }
+
     /// Anthropic has no OpenAI-compatible embeddings endpoint.
     pub fn supports_embeddings(&self) -> bool {
         self.kind != ProviderKind::Anthropic
@@ -304,6 +319,13 @@ pub struct McpConfig {
     pub sandbox_profile: Option<String>,
     /// Argument checks applied to calls the tool rules would otherwise allow.
     pub rules: Vec<McpRule>,
+    /// Tools whose calls wait for an operator: the first call is refused with an approval id,
+    /// and an identical retry passes once after `oxcage approvals approve <id>`.
+    pub require_approval: Vec<String>,
+    /// Heuristic scan of upstream tool definitions and results for prompt injection.
+    pub scan: ScanMode,
+    /// Extra regex detectors for the scan.
+    pub scan_patterns: Vec<CustomDetector>,
     /// JSON file pinning each upstream tool's definition on first sight. A tool whose
     /// description or schema later changes is hidden and its calls are refused until
     /// its entry is removed from the file. Empty disables pinning.
@@ -320,7 +342,38 @@ impl Default for McpConfig {
             sandbox_tools: vec!["oxcage_exec".into()],
             sandbox_profile: None,
             rules: Vec::new(),
+            require_approval: Vec::new(),
+            scan: ScanMode::Warn,
+            scan_patterns: Vec::new(),
             pin_file: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScanMode {
+    Off,
+    #[default]
+    Warn,
+    Block,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CacheConfig {
+    /// Reuse responses to identical non-streaming requests that set `temperature` to 0.
+    pub enabled: bool,
+    pub ttl_secs: u64,
+    pub max_entries: usize,
+}
+
+impl Default for CacheConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            ttl_secs: 300,
+            max_entries: 1000,
         }
     }
 }

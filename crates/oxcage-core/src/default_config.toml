@@ -10,6 +10,9 @@
 listen = "127.0.0.1:8787"
 # Upper bound for one upstream call, including a streamed body.
 request_timeout_secs = 300
+# Environment variable holding the key for /admin/* (MCP approvals). Needed when
+# mcp.require_approval is set; keep it out of the agent's environment.
+admin_key_env = ""
 
 # Client keys. When at least one is defined, every request needs
 # `Authorization: Bearer <key>`, and usage is charged to `budget_key`.
@@ -117,6 +120,13 @@ state_file = ""
 # max_usd = 25.0
 # max_rpm = 60
 
+[cache]
+# Reuse the response to an identical non-streaming request that sets temperature
+# to 0, per budget key. Off by default.
+enabled = false
+ttl_secs = 300
+max_entries = 1000
+
 [mcp]
 # Streamable-HTTP MCP server that receives allowed tool calls.
 # Empty: oxcage answers MCP itself and serves only the sandbox tools.
@@ -129,6 +139,17 @@ deny = ["*delete*", "*shell*", "*exec*"]
 # Pin every upstream tool definition (description + schema) on first sight in this
 # file. A tool that changes later is hidden and refused until its entry is removed.
 pin_file = ""
+# Tools that need an operator's OK. The first call is refused with an approval id; after
+# `oxcage approvals approve <id>` an identical retry passes once. Needs
+# gateway.admin_key_env.
+require_approval = []
+# Heuristic scan of upstream tool definitions and results for prompt injection
+# ("ignore previous instructions", <IMPORTANT>, hidden characters, ...):
+# "off", "warn" (audit only) or "block". A tripwire, not a guarantee.
+scan = "warn"
+# [[mcp.scan_patterns]]
+# name = "codeword"
+# pattern = "(?i)xyzzy"
 # Tools oxcage executes itself inside the sandbox when started with `oxcage up`.
 # They are refused under plain `oxcage gateway`.
 sandbox_tools = ["oxcage_exec"]
