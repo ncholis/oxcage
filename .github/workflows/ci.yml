@@ -26,6 +26,9 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      - name: allow unprivileged user namespaces (native Linux sandbox tests)
+        if: matrix.os == 'ubuntu-latest'
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
       - name: fmt
         run: cargo fmt --all -- --check
       - name: clippy

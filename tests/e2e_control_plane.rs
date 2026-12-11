@@ -13,7 +13,9 @@ use axum::http::{StatusCode, header};
 use axum::response::Response;
 use axum::routing::post;
 use axum::{Json, Router};
-use oxcage_core::config::{Config, DEFAULT_CONFIG, PolicyAction, ProviderConfig, ProviderKind};
+use oxcage_core::config::{
+    Backend, Config, DEFAULT_CONFIG, PolicyAction, ProviderConfig, ProviderKind,
+};
 use oxcage_core::{AuditLogger, Redactor, Vault, audit::read_log};
 use oxcage_gateway::{AppState, router};
 use oxcage_sandbox::{SandboxSpec, StdioMode, run};
@@ -38,9 +40,27 @@ fn provider(name: &str, addr: SocketAddr) -> ProviderConfig {
     }
 }
 
+/// Hosts that forbid unprivileged user namespaces (AppArmor on CI runners)
+/// cannot run the native Linux sandbox, which fails closed; run those unconfined.
+fn backend() -> Backend {
+    let userns = !cfg!(target_os = "linux")
+        || std::process::Command::new("unshare")
+            .args(["-U", "true"])
+            .status()
+            .is_ok_and(|s| s.success());
+    if userns {
+        Backend::Auto
+    } else {
+        Backend::Unconfined
+    }
+}
+
 fn config(dir: &Path) -> Config {
     let mut cfg = Config::default();
     cfg.audit.path = dir.join("audit.jsonl").to_string_lossy().into_owned();
+    for p in cfg.sandbox.profiles.values_mut() {
+        p.backend = backend();
+    }
     cfg
 }
 
@@ -370,7 +390,10 @@ async fn sandbox_scrubs_environment() {
         vec!["env".into()]
     };
     let out = run(
-        &SandboxSpec::default(),
+        &SandboxSpec {
+            backend: backend(),
+            ..Default::default()
+        },
         &argv,
         StdioMode::Capture,
         &AuditLogger::disabled(),
@@ -388,6 +411,7 @@ async fn sandbox_scrubs_environment() {
 async fn sandbox_kills_command_at_timeout() {
     let spec = SandboxSpec {
         timeout_secs: 1,
+        backend: backend(),
         ..Default::default()
     };
     let argv: Vec<String> = if cfg!(windows) {
