@@ -8,6 +8,8 @@
 
 oxcage is one native binary that sits between AI agents and everything they touch: an OpenAI-compatible gateway that scrubs PII and secrets before any provider sees them, falls back across providers, enforces token and dollar budgets and filters MCP tool calls through an allow/deny policy. Code the agent wants to run goes to a process sandbox with an ephemeral directory, a scrubbed environment and an egress allowlist, using the isolation each OS offers without root, Docker or a VM.
 
+mcp-name: io.github.ncholis/oxcage
+
 ```text
                        +----------------------- oxcage gateway -----------------------+
                        |  PII + secret redaction   MCP tool firewall   budget limits  |
