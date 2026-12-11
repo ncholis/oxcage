@@ -17,8 +17,8 @@ host, the operator and the config file are trusted.
 | LLM traffic | PII and secrets replaced by placeholders before any provider sees them; originals restored in the response | Gateway, regex detectors |
 | MCP | Tool allow/deny globs, argument rules (`[[mcp.rules]]`), pinned tool definitions (`mcp.pin_file`), operator approval for risky tools (`mcp.require_approval`), heuristic injection scan of tool definitions and results (`mcp.scan`) | Gateway |
 | Spend | Token and USD budgets, requests per minute, per key | Gateway, in memory (optionally saved to `budget.state_file`) |
-| Sandbox filesystem | Linux: `pivot_root` into a minimal root (workdir, `/tmp`, read-only system dirs). macOS: Seatbelt write and credential-directory rules. Windows: none beyond an ephemeral workdir | Kernel (Linux, macOS) |
-| Sandbox network | Linux: private network namespace; the only route out is a bridge to the egress allowlist proxy. macOS: Seatbelt allows only the proxy port. Windows: proxy variables only, so a client that ignores them is not stopped | Kernel (Linux, macOS) |
+| Sandbox filesystem | Linux: `pivot_root` into a minimal root (workdir, `/tmp`, read-only system dirs). macOS: Seatbelt write and credential-directory rules. Windows: AppContainer when no hosts are allowed, otherwise only an ephemeral workdir | Kernel (Linux, macOS) |
+| Sandbox network | Linux: private network namespace; the only route out is a bridge to the egress allowlist proxy. macOS: Seatbelt allows only the proxy port. Windows: AppContainer without capabilities (no network) when no hosts are allowed; with allowed hosts, proxy variables only, so a client that ignores them is not stopped | Kernel (Linux, macOS) |
 | Sandbox resources | Linux: `RLIMIT_DATA`, seccomp denylist, `no_new_privs`. Windows: Job Object memory and process limits. macOS: timeout only | Kernel |
 | Audit | JSONL log with a SHA-256 hash chain (`oxcage audit --verify`) and optional rotation | oxcage |
 
@@ -42,8 +42,7 @@ actually applied.
 - **The audit hash chain detects edits and removals in the middle of a log.** It
   does not detect truncation at the tail or replacement of the whole file; ship the
   log somewhere the agent host cannot write if that matters.
-- **Windows sandbox is the weakest.** No filesystem or network isolation, so a
-  hostile program can read what the user can read and connect anywhere. Use
+- **Windows sandbox is weaker when hosts are allowed.** Without allowed hosts the command runs in an AppContainer (no network, limited files). With `allow_net_hosts` it falls back to a Job Object: no filesystem or network isolation, so a hostile program can read what the user can read and connect anywhere. An AppContainer profile is created and removed per run; a crash can leave a stale one in the user registry. Use
   `backend = "container"` or Linux for untrusted code.
 - **Linux requires unprivileged user namespaces.** If the host forbids them (for
   example AppArmor on recent Ubuntu), `auto` and `native` refuse to run rather than

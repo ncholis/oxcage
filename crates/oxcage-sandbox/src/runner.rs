@@ -28,7 +28,7 @@ use crate::policy::{Backend, SandboxSpec, scrubbed_env};
 const BRIDGE_PORT: u16 = 3128;
 
 /// Per-stream capture limit; the rest is drained and dropped.
-const OUTPUT_CAP: u64 = 1 << 20;
+pub(crate) const OUTPUT_CAP: u64 = 1 << 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StdioMode {
@@ -117,6 +117,55 @@ pub async fn run(
         format!("timeout:{}s", spec.timeout_secs.max(1)),
     ];
 
+    // No network needed: an AppContainer gives filesystem and network isolation on Windows.
+    #[cfg(windows)]
+    if matches!(spec.backend, Backend::Auto | Backend::Native) && spec.allow_net_hosts.is_empty() {
+        let contained = crate::appcontainer::run(
+            crate::appcontainer::Limits {
+                max_memory_mb: spec.max_memory_mb,
+                max_processes: spec.max_processes,
+            },
+            program,
+            args,
+            &work_dir,
+            &spec.ro_mounts,
+            &env,
+            mode,
+            Duration::from_secs(spec.timeout_secs.max(1)),
+        )
+        .await;
+        match contained {
+            Ok(o) => {
+                isolation.push("windows:appcontainer(fs+net)".into());
+                if spec.max_memory_mb > 0 {
+                    isolation.push(format!("windows:job-memory={}MiB", spec.max_memory_mb));
+                }
+                if spec.max_processes > 0 {
+                    isolation.push(format!("windows:job-processes={}", spec.max_processes));
+                }
+                drop(proxy);
+                return Ok(record(
+                    audit,
+                    program,
+                    args.len(),
+                    started,
+                    RunOutput {
+                        exit_code: o.exit_code,
+                        timed_out: o.timed_out,
+                        duration_ms: 0,
+                        stdout: o.stdout,
+                        stderr: o.stderr,
+                        isolation,
+                    },
+                ));
+            }
+            Err(e) if spec.backend == Backend::Auto => {
+                isolation.push(format!("windows:appcontainer-unavailable({e:#})"));
+            }
+            Err(e) => return Err(e).context("AppContainer failed and backend = \"native\""),
+        }
+    }
+
     let (mut child, killer) = match spec.backend {
         Backend::Container => {
             let (mut cmd, name) = container_command(spec, argv, &work_dir, &env, &mut isolation);
@@ -178,23 +227,39 @@ pub async fn run(
     let stderr = collect(stderr).await;
     drop(proxy);
 
-    let out = RunOutput {
-        exit_code,
-        timed_out,
-        duration_ms: started.elapsed().as_millis() as u64,
-        stdout,
-        stderr,
-        isolation,
-    };
+    Ok(record(
+        audit,
+        program,
+        args.len(),
+        started,
+        RunOutput {
+            exit_code,
+            timed_out,
+            duration_ms: 0,
+            stdout,
+            stderr,
+            isolation,
+        },
+    ))
+}
+
+fn record(
+    audit: &AuditLogger,
+    program: &str,
+    args: usize,
+    started: Instant,
+    mut out: RunOutput,
+) -> RunOutput {
+    out.duration_ms = started.elapsed().as_millis() as u64;
     audit.log(
         "sandbox_run",
         json!({
-            "program": program, "args": args.len(), "exit_code": out.exit_code,
+            "program": program, "args": args, "exit_code": out.exit_code,
             "timed_out": out.timed_out, "duration_ms": out.duration_ms,
             "isolation": out.isolation,
         }),
     );
-    Ok(out)
+    out
 }
 
 fn configure(
@@ -1138,7 +1203,7 @@ mod native {
 }
 
 #[cfg(windows)]
-mod win {
+pub(crate) mod win {
     use std::ffi::c_void;
     use std::io;
 
@@ -1383,5 +1448,139 @@ mod tests {
         assert!(p.contains("(subpath \"/tmp/w\\\"x\")"));
         assert!(p.contains("/Users/a/.ssh"));
         assert!(p.contains("(allow network-outbound (remote ip \"localhost:4100\"))"));
+    }
+}
+
+#[cfg(all(test, windows))]
+mod appcontainer_tests {
+    use super::*;
+
+    fn argv(script: &str) -> Vec<String> {
+        vec!["cmd".into(), "/C".into(), script.into()]
+    }
+
+    async fn go(backend: Backend, script: &str) -> RunOutput {
+        let spec = SandboxSpec {
+            backend,
+            ..Default::default()
+        };
+        run(
+            &spec,
+            &argv(script),
+            StdioMode::Capture,
+            &AuditLogger::disabled(),
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn appcontainer_hides_host_files_and_keeps_the_workdir_writable() {
+        let secret_dir = tempfile::tempdir().unwrap();
+        let secret = secret_dir.path().join("secret.txt");
+        std::fs::write(&secret, "hunter2").unwrap();
+
+        let open = go(Backend::Unconfined, &format!("type {}", secret.display())).await;
+        assert!(open.stdout.contains("hunter2"), "control run: {open:?}");
+
+        let script = format!(
+            "type {} 2>nul && exit 1 & echo ok> w.txt & type w.txt",
+            secret.display()
+        );
+        let out = go(Backend::Auto, &script).await;
+        assert!(
+            out.isolation
+                .iter()
+                .any(|l| l == "windows:appcontainer(fs+net)"),
+            "{out:?}"
+        );
+        assert!(!out.stdout.contains("hunter2"), "{out:?}");
+        assert!(out.stdout.contains("ok"), "workdir is writable: {out:?}");
+        assert_eq!(out.exit_code, Some(0), "{out:?}");
+    }
+
+    #[tokio::test]
+    async fn appcontainer_blocks_loopback_connections() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let h = hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                h.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = tokio::io::AsyncWriteExt::write_all(
+                    &mut s,
+                    b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nhi",
+                )
+                .await;
+            }
+        });
+        let curl = format!("curl.exe --noproxy * -s -m 5 http://127.0.0.1:{port}/");
+        go(Backend::Unconfined, &curl).await;
+        let before = hits.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            before, 1,
+            "control: the unconfined run reaches the listener"
+        );
+        let out = go(Backend::Auto, &curl).await;
+        assert!(
+            out.isolation
+                .iter()
+                .any(|l| l == "windows:appcontainer(fs+net)"),
+            "{out:?}"
+        );
+        assert_ne!(out.exit_code, Some(0), "{out:?}");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), before);
+    }
+
+    #[tokio::test]
+    async fn runs_with_allowed_hosts_keep_the_job_object_path() {
+        let spec = SandboxSpec {
+            backend: Backend::Auto,
+            allow_net_hosts: vec!["example.com".into()],
+            ..Default::default()
+        };
+        let out = run(
+            &spec,
+            &argv("echo hi"),
+            StdioMode::Capture,
+            &AuditLogger::disabled(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            out.isolation.iter().all(|l| !l.contains("appcontainer")),
+            "{out:?}"
+        );
+        assert!(out.stdout.contains("hi"));
+    }
+}
+
+#[cfg(all(test, windows))]
+mod appcontainer_lifecycle_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn exit_code_and_timeout_are_reported() {
+        let mut spec = SandboxSpec::default();
+        let exit3 = vec!["cmd".into(), "/C".into(), "exit 3".into()];
+        let out = run(&spec, &exit3, StdioMode::Capture, &AuditLogger::disabled())
+            .await
+            .unwrap();
+        assert_eq!(out.exit_code, Some(3), "{out:?}");
+        assert!(out.isolation.iter().any(|l| l.contains("appcontainer")));
+
+        spec.timeout_secs = 1;
+        let spin = vec![
+            "cmd".into(),
+            "/C".into(),
+            "for /L %i in (1,1,2000000000) do @echo>nul".into(),
+        ];
+        let out = run(&spec, &spin, StdioMode::Capture, &AuditLogger::disabled())
+            .await
+            .unwrap();
+        assert!(out.timed_out, "{out:?}");
+        assert_eq!(out.exit_code, None);
+        assert!(out.duration_ms < 8_000, "{out:?}");
     }
 }

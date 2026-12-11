@@ -418,7 +418,7 @@ async fn sandbox_kills_command_at_timeout() {
         vec![
             "cmd".into(),
             "/C".into(),
-            "ping -n 10 127.0.0.1 >NUL".into(),
+            "for /L %i in (1,1,2000000000) do @echo>nul".into(),
         ]
     } else {
         vec!["sleep".into(), "10".into()]
