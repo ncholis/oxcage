@@ -3,12 +3,12 @@
   "name": "io.github.ncholis/oxcage",
   "description": "AI gateway and MCP firewall: PII redaction, budgets, tool policy, plus a cross-platform sandbox",
   "repository": { "url": "https://github.com/ncholis/oxcage", "source": "github" },
-  "version": "0.2.0",
+  "version": "0.2.1",
   "packages": [
     {
       "registryType": "cargo",
       "identifier": "oxcage-cli",
-      "version": "0.2.0",
+      "version": "0.2.1",
       "packageArguments": [{ "type": "positional", "value": "up" }],
       "transport": { "type": "streamable-http", "url": "http://127.0.0.1:8787/mcp" }
     }

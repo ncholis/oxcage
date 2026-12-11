@@ -39,7 +39,7 @@ oxcage has no official image. A minimal one:
 
 ```dockerfile
 FROM debian:bookworm-slim
-ADD https://github.com/ncholis/oxcage/releases/download/v0.2.0/oxcage-x86_64-unknown-linux-gnu.tar.gz /tmp/o.tgz
+ADD https://github.com/ncholis/oxcage/releases/download/v0.2.1/oxcage-x86_64-unknown-linux-gnu.tar.gz /tmp/o.tgz
 RUN tar -xzf /tmp/o.tgz -C /usr/local/bin oxcage && rm /tmp/o.tgz
 USER 65534
 ENTRYPOINT ["oxcage", "-c", "/etc/oxcage/oxcage.toml", "gateway", "--listen", "0.0.0.0:8787"]
