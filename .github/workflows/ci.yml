@@ -34,6 +34,8 @@ jobs:
       - name: clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: test
+        env:
+          OXCAGE_REQUIRE_USERNS: ${{ matrix.os == 'ubuntu-latest' && '1' || '' }}
         run: cargo test --workspace --locked
       - name: package listing
         if: matrix.os == 'ubuntu-latest'

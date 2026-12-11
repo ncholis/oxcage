@@ -1058,6 +1058,11 @@ mod tests {
     #[tokio::test]
     async fn host_files_outside_the_workdir_are_invisible() {
         if spec().backend == Backend::Unconfined {
+            // CI sets this so a blocked userns cannot silently skip the test.
+            assert!(
+                std::env::var_os("OXCAGE_REQUIRE_USERNS").is_none_or(|v| v.is_empty()),
+                "OXCAGE_REQUIRE_USERNS is set but unprivileged user namespaces are unavailable"
+            );
             return;
         }
         let secret_dir = tempfile::tempdir().unwrap();
