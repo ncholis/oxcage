@@ -391,28 +391,20 @@ mod native {
             }
             cmd
         };
+        // Mount points for the new root; the child mounts over this dir in its own
+        // mount namespace, so the host copy stays empty and can go once the child has exec'd.
+        let root = tempfile::Builder::new().prefix("oxcage-root-").tempdir()?;
         // A network namespace would cut the sandbox off from the loopback proxy too.
-        let plan = linux::Plan::new(spec, true, proxy.is_none())?;
+        let plan = linux::Plan::new(spec, proxy.is_none(), work_dir, root.path())?;
         let labels = plan.labels();
-        match build(plan).spawn() {
-            Ok(child) => {
-                isolation.extend(labels);
-                let k = Killer::for_child(&child);
-                Ok((child, k))
-            }
-            Err(e) if spec.backend == Backend::Auto => {
-                let plan = linux::Plan::new(spec, false, false)?;
-                let labels = plan.labels();
-                let child = build(plan)
-                    .spawn()
-                    .with_context(|| format!("starting {program}"))?;
-                isolation.push(format!("linux:namespaces-unavailable({e})"));
-                isolation.extend(labels);
-                let k = Killer::for_child(&child);
-                Ok((child, k))
-            }
-            Err(e) => Err(e).context("linux namespaces unavailable and backend = \"native\""),
-        }
+        // Fail closed: running unconfined needs an explicit backend = "none".
+        let child = build(plan).spawn().context(
+            "linux sandbox unavailable (user namespaces disabled?); \
+             use backend = \"container\" or, to run unisolated, backend = \"none\"",
+        )?;
+        isolation.extend(labels);
+        let k = Killer::for_child(&child);
+        Ok((child, k))
     }
 }
 
@@ -428,78 +420,215 @@ mod linux {
 
     const SECCOMP_MODE_FILTER: libc::c_ulong = 2;
 
+    /// Host paths every program needs to start. Everything else on the host,
+    /// `$HOME` and `~/.ssh` included, is absent from the sandbox's root.
+    const SYSTEM_RO: &[&str] = &[
+        "/usr",
+        "/bin",
+        "/sbin",
+        "/lib",
+        "/lib32",
+        "/lib64",
+        "/etc/ssl",
+        "/etc/ca-certificates",
+        "/etc/alternatives",
+        "/etc/ld.so.cache",
+        "/etc/ld.so.conf",
+        "/etc/ld.so.conf.d",
+        "/etc/passwd",
+        "/etc/group",
+        "/etc/nsswitch.conf",
+        "/etc/localtime",
+        "/etc/hosts",
+        "/etc/resolv.conf",
+    ];
+    const DEVICES: &[&str] = &[
+        "/dev/null",
+        "/dev/zero",
+        "/dev/full",
+        "/dev/random",
+        "/dev/urandom",
+    ];
+
+    /// One mount-time action, prepared before fork so `enter` only issues syscalls.
+    enum Step {
+        Mkdir(CString),
+        Touch(CString),
+        Symlink {
+            target: CString,
+            link: CString,
+        },
+        Tmpfs(CString),
+        Bind {
+            src: CString,
+            dst: CString,
+            remount: Option<libc::c_ulong>,
+        },
+    }
+
+    #[derive(Default)]
+    struct RootBuilder {
+        root: std::path::PathBuf,
+        made: std::collections::BTreeSet<std::path::PathBuf>,
+        steps: Vec<Step>,
+    }
+
+    impl RootBuilder {
+        fn dst(&self, abs: &std::path::Path) -> Result<CString> {
+            let rel = abs.strip_prefix("/").unwrap_or(abs);
+            Ok(CString::new(self.root.join(rel).as_os_str().as_bytes())?)
+        }
+
+        /// `mkdir -p` of `abs` inside the new root.
+        fn mkdirs(&mut self, abs: &std::path::Path) -> Result<()> {
+            let mut chain: Vec<_> = abs.ancestors().filter(|p| p.parent().is_some()).collect();
+            chain.reverse();
+            for p in chain {
+                if self.made.insert(p.to_path_buf()) {
+                    self.steps.push(Step::Mkdir(self.dst(p)?));
+                }
+            }
+            Ok(())
+        }
+
+        fn bind(&mut self, abs: &std::path::Path, ro: bool) -> Result<()> {
+            let dir = abs.is_dir();
+            if dir {
+                self.mkdirs(abs)?;
+            } else {
+                self.mkdirs(abs.parent().unwrap_or(std::path::Path::new("/")))?;
+                self.steps.push(Step::Touch(self.dst(abs)?));
+            }
+            let src = CString::new(abs.as_os_str().as_bytes())?;
+            let remount = if ro {
+                Some(mount_flags(&src, abs)?)
+            } else {
+                None
+            };
+            self.steps.push(Step::Bind {
+                src,
+                dst: self.dst(abs)?,
+                remount,
+            });
+            Ok(())
+        }
+
+        /// Binds `p`, or recreates it when it is a symlink (`/bin -> usr/bin`).
+        fn system(&mut self, p: &str) -> Result<()> {
+            let path = std::path::Path::new(p);
+            let Ok(meta) = std::fs::symlink_metadata(path) else {
+                return Ok(());
+            };
+            if meta.is_symlink() {
+                self.mkdirs(path.parent().unwrap_or(std::path::Path::new("/")))?;
+                let target = CString::new(std::fs::read_link(path)?.as_os_str().as_bytes())?;
+                self.steps.push(Step::Symlink {
+                    target,
+                    link: self.dst(path)?,
+                });
+                Ok(())
+            } else {
+                self.bind(path, true)
+            }
+        }
+    }
+
+    /// A bind remount inside a user namespace must keep the locked flags.
+    fn mount_flags(c: &CStr, abs: &std::path::Path) -> Result<libc::c_ulong> {
+        // SAFETY: zeroed statvfs is a valid out-parameter.
+        let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+        // SAFETY: c is NUL-terminated, st is a valid pointer.
+        if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+            bail!("statvfs {}: {}", abs.display(), io::Error::last_os_error());
+        }
+        let mut flags = 0;
+        for (st_flag, ms_flag) in [
+            (libc::ST_NOSUID, libc::MS_NOSUID),
+            (libc::ST_NODEV, libc::MS_NODEV),
+            (libc::ST_NOEXEC, libc::MS_NOEXEC),
+            (libc::ST_NOATIME, libc::MS_NOATIME),
+            (libc::ST_NODIRATIME, libc::MS_NODIRATIME),
+            (libc::ST_RELATIME, libc::MS_RELATIME),
+        ] {
+            if st.f_flag & st_flag != 0 {
+                flags |= ms_flag;
+            }
+        }
+        Ok(flags)
+    }
+
     pub struct Plan {
-        namespaces: bool,
         new_net: bool,
         uid_map: Vec<u8>,
         gid_map: Vec<u8>,
-        ro: Vec<(CString, libc::c_ulong)>,
+        root: CString,
+        work: CString,
+        steps: Vec<Step>,
+        ro_mounts: usize,
         mem_bytes: u64,
         filter: Vec<libc::sock_filter>,
     }
 
     impl Plan {
-        pub fn new(spec: &SandboxSpec, namespaces: bool, new_net: bool) -> Result<Self> {
+        /// `root` is an empty host directory that becomes the sandbox's `/`.
+        pub fn new(
+            spec: &SandboxSpec,
+            new_net: bool,
+            work_dir: &std::path::Path,
+            root: &std::path::Path,
+        ) -> Result<Self> {
             // SAFETY: getuid/getgid cannot fail.
             let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
-            let mut ro = Vec::new();
+            let mut b = RootBuilder {
+                root: root.to_path_buf(),
+                ..Default::default()
+            };
+            for p in SYSTEM_RO {
+                b.system(p)?;
+            }
+            for p in DEVICES {
+                if std::path::Path::new(p).exists() {
+                    b.bind(std::path::Path::new(p), false)?;
+                }
+            }
+            b.mkdirs(std::path::Path::new("/tmp"))?;
+            b.steps
+                .push(Step::Tmpfs(b.dst(std::path::Path::new("/tmp"))?));
             for p in &spec.ro_mounts {
                 let abs = std::fs::canonicalize(p)
                     .with_context(|| format!("ro_mount {} does not exist", p.display()))?;
-                let c = CString::new(abs.as_os_str().as_bytes())?;
-                // SAFETY: zeroed statvfs is a valid out-parameter.
-                let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
-                // SAFETY: c is NUL-terminated, st is a valid pointer.
-                if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
-                    bail!("statvfs {}: {}", abs.display(), io::Error::last_os_error());
-                }
-                // A bind remount inside a user namespace must keep the locked flags.
-                let mut flags = 0;
-                for (st_flag, ms_flag) in [
-                    (libc::ST_NOSUID, libc::MS_NOSUID),
-                    (libc::ST_NODEV, libc::MS_NODEV),
-                    (libc::ST_NOEXEC, libc::MS_NOEXEC),
-                    (libc::ST_NOATIME, libc::MS_NOATIME),
-                    (libc::ST_NODIRATIME, libc::MS_NODIRATIME),
-                    (libc::ST_RELATIME, libc::MS_RELATIME),
-                ] {
-                    if st.f_flag & st_flag != 0 {
-                        flags |= ms_flag;
-                    }
-                }
-                ro.push((c, flags));
+                b.bind(&abs, true)?;
             }
+            // Last, so it stays writable even under a read-only mount or /tmp.
+            b.bind(work_dir, false)?;
             Ok(Self {
-                namespaces,
-                new_net: namespaces && new_net,
+                new_net,
                 uid_map: format!("{uid} {uid} 1").into_bytes(),
                 gid_map: format!("{gid} {gid} 1").into_bytes(),
-                ro,
+                root: CString::new(root.as_os_str().as_bytes())?,
+                work: CString::new(work_dir.as_os_str().as_bytes())?,
+                steps: b.steps,
+                ro_mounts: spec.ro_mounts.len(),
                 mem_bytes: spec.max_memory_mb * 1024 * 1024,
                 filter: seccomp_filter(),
             })
         }
 
         pub fn labels(&self) -> Vec<String> {
-            let mut l = Vec::new();
-            if self.namespaces {
-                l.extend(
-                    [
-                        "linux:userns",
-                        "linux:mountns",
-                        "linux:ipcns",
-                        "linux:utsns",
-                    ]
-                    .map(String::from),
-                );
-                if self.new_net {
-                    l.push("linux:netns(no-network)".into());
-                }
-                if !self.ro.is_empty() {
-                    l.push(format!("linux:ro-binds({})", self.ro.len()));
-                }
-            } else if !self.ro.is_empty() {
-                l.push("linux:ro-binds-unenforced".into());
+            let mut l = [
+                "linux:userns",
+                "linux:mountns",
+                "linux:ipcns",
+                "linux:utsns",
+                "linux:pivot-root(minimal-root)",
+            ]
+            .map(String::from)
+            .to_vec();
+            if self.new_net {
+                l.push("linux:netns(no-network)".into());
+            }
+            if self.ro_mounts > 0 {
+                l.push(format!("linux:ro-binds({})", self.ro_mounts));
             }
             l.push("linux:no-new-privs".into());
             if !self.filter.is_empty() {
@@ -514,47 +643,95 @@ mod linux {
         /// Runs in the forked child, before exec.
         pub fn enter(&self) -> io::Result<()> {
             let null = std::ptr::null::<libc::c_char>();
-            if self.namespaces {
-                let mut flags = libc::CLONE_NEWUSER
-                    | libc::CLONE_NEWNS
-                    | libc::CLONE_NEWIPC
-                    | libc::CLONE_NEWUTS;
-                if self.new_net {
-                    flags |= libc::CLONE_NEWNET;
-                }
-                // SAFETY: single-threaded child after fork.
-                check(unsafe { libc::unshare(flags) })?;
-                write_file(c"/proc/self/setgroups", b"deny")?;
-                write_file(c"/proc/self/uid_map", &self.uid_map)?;
-                write_file(c"/proc/self/gid_map", &self.gid_map)?;
-                // SAFETY: valid NUL-terminated paths or null where the kernel allows it.
-                check(unsafe {
-                    libc::mount(
-                        null,
-                        c"/".as_ptr(),
-                        null,
-                        libc::MS_REC | libc::MS_PRIVATE,
-                        std::ptr::null(),
-                    )
-                })?;
-                for (path, keep) in &self.ro {
-                    // SAFETY: as above.
-                    check(unsafe {
-                        libc::mount(
-                            path.as_ptr(),
-                            path.as_ptr(),
-                            null,
-                            libc::MS_BIND | libc::MS_REC,
-                            std::ptr::null(),
-                        )
-                    })?;
-                    let remount = libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY | keep;
-                    // SAFETY: as above.
-                    check(unsafe {
-                        libc::mount(null, path.as_ptr(), null, remount, std::ptr::null())
-                    })?;
+            let mut flags =
+                libc::CLONE_NEWUSER | libc::CLONE_NEWNS | libc::CLONE_NEWIPC | libc::CLONE_NEWUTS;
+            if self.new_net {
+                flags |= libc::CLONE_NEWNET;
+            }
+            let nodata = std::ptr::null();
+            // SAFETY: single-threaded child after fork.
+            check(unsafe { libc::unshare(flags) })?;
+            write_file(c"/proc/self/setgroups", b"deny")?;
+            write_file(c"/proc/self/uid_map", &self.uid_map)?;
+            write_file(c"/proc/self/gid_map", &self.gid_map)?;
+            // SAFETY: valid NUL-terminated paths or null where the kernel allows it.
+            check(unsafe {
+                libc::mount(
+                    null,
+                    c"/".as_ptr(),
+                    null,
+                    libc::MS_REC | libc::MS_PRIVATE,
+                    nodata,
+                )
+            })?;
+            let tmpfs = |dst: &CStr| unsafe {
+                // SAFETY: as above.
+                libc::mount(
+                    c"tmpfs".as_ptr(),
+                    dst.as_ptr(),
+                    c"tmpfs".as_ptr(),
+                    libc::MS_NOSUID | libc::MS_NODEV,
+                    nodata,
+                )
+            };
+            check(tmpfs(&self.root))?;
+            for step in &self.steps {
+                match step {
+                    Step::Mkdir(p) => {
+                        // SAFETY: valid NUL-terminated path.
+                        let r = unsafe { libc::mkdir(p.as_ptr(), 0o755) };
+                        if r != 0 && io::Error::last_os_error().raw_os_error() != Some(libc::EEXIST)
+                        {
+                            return Err(io::Error::last_os_error());
+                        }
+                    }
+                    Step::Touch(p) => {
+                        // SAFETY: valid NUL-terminated path.
+                        let fd = unsafe {
+                            libc::open(
+                                p.as_ptr(),
+                                libc::O_CREAT | libc::O_WRONLY | libc::O_CLOEXEC,
+                                0o644,
+                            )
+                        };
+                        check(fd)?;
+                        // SAFETY: fd was just opened.
+                        unsafe { libc::close(fd) };
+                    }
+                    Step::Symlink { target, link } => {
+                        // SAFETY: valid NUL-terminated paths.
+                        check(unsafe { libc::symlink(target.as_ptr(), link.as_ptr()) })?;
+                    }
+                    Step::Tmpfs(dst) => check(tmpfs(dst))?,
+                    Step::Bind { src, dst, remount } => {
+                        // SAFETY: as above.
+                        check(unsafe {
+                            libc::mount(
+                                src.as_ptr(),
+                                dst.as_ptr(),
+                                null,
+                                libc::MS_BIND | libc::MS_REC,
+                                nodata,
+                            )
+                        })?;
+                        if let Some(keep) = remount {
+                            let flags = libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY | keep;
+                            // SAFETY: as above.
+                            check(unsafe { libc::mount(null, dst.as_ptr(), null, flags, nodata) })?;
+                        }
+                    }
                 }
             }
+            // pivot_root(".", ".") stacks the old root on the new one; detaching it
+            // leaves only the mounts built above.
+            // SAFETY: valid NUL-terminated paths.
+            check(unsafe { libc::chdir(self.root.as_ptr()) })?;
+            check(
+                unsafe { libc::syscall(libc::SYS_pivot_root, c".".as_ptr(), c".".as_ptr()) }
+                    as libc::c_int,
+            )?;
+            check(unsafe { libc::umount2(c".".as_ptr(), libc::MNT_DETACH) })?;
+            check(unsafe { libc::chdir(self.work.as_ptr()) })?;
             if self.mem_bytes > 0 {
                 let lim = libc::rlimit {
                     rlim_cur: self.mem_bytes,
@@ -859,10 +1036,54 @@ mod tests {
         }
     }
 
+    /// Hosts that forbid unprivileged user namespaces (AppArmor) cannot run the
+    /// native Linux sandbox; those tests fall back to an explicit unconfined run.
+    fn spec() -> SandboxSpec {
+        let userns = !cfg!(target_os = "linux")
+            || std::process::Command::new("unshare")
+                .args(["-U", "true"])
+                .status()
+                .is_ok_and(|s| s.success());
+        SandboxSpec {
+            backend: if userns {
+                Backend::Auto
+            } else {
+                Backend::Unconfined
+            },
+            ..Default::default()
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn host_files_outside_the_workdir_are_invisible() {
+        if spec().backend == Backend::Unconfined {
+            return;
+        }
+        let secret_dir = tempfile::tempdir().unwrap();
+        let secret = secret_dir.path().join("secret");
+        std::fs::write(&secret, "hunter2").unwrap();
+        let script = format!(
+            "cat {s} 2>/dev/null && exit 1; echo ok > w.txt; ls /home 2>/dev/null && exit 2; exit 0",
+            s = secret.display()
+        );
+        let argv = vec!["sh".to_string(), "-c".to_string(), script];
+        let out = run(&spec(), &argv, StdioMode::Capture, &AuditLogger::disabled())
+            .await
+            .unwrap();
+        assert_eq!(out.exit_code, Some(0), "{out:?}");
+        assert!(!out.stdout.contains("hunter2"), "{out:?}");
+        assert!(
+            out.isolation
+                .iter()
+                .any(|l| l.starts_with("linux:pivot-root"))
+        );
+    }
+
     #[tokio::test]
     async fn captures_output_and_exit_code() {
         let out = run(
-            &SandboxSpec::default(),
+            &spec(),
             &echo("caged"),
             StdioMode::Capture,
             &AuditLogger::disabled(),
@@ -879,7 +1100,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let spec = SandboxSpec {
             work_dir: Some(dir.path().join("w")),
-            ..Default::default()
+            ..spec()
         };
         let cmd = if cfg!(windows) {
             vec!["cmd".into(), "/C".into(), "echo hi> out.txt".into()]

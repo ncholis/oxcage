@@ -138,12 +138,12 @@ oxcage audit --kind mcp_tool_call -n 20
 
 | Layer | Linux | macOS | Windows |
 |-------|-------|-------|---------|
-| Filesystem | user + mount namespace, read-only binds for `ro_mounts` | Seatbelt: writes only in workdir, `~/.ssh`, `~/.aws` and similar unreadable | ephemeral workdir |
+| Filesystem | user + mount namespace, `pivot_root` into a tmpfs root holding only the workdir (rw), `/tmp` (tmpfs), read-only `/usr`, `/lib*`, `/bin`, a few `/etc` files and `ro_mounts`; `$HOME` and `~/.ssh` do not exist inside. No `/proc` | Seatbelt: writes only in workdir, `~/.ssh`, `~/.aws` and similar unreadable | ephemeral workdir |
 | Network | network namespace when no host is allowed, else egress proxy | Seatbelt: only the egress proxy port | egress proxy via `HTTP(S)_PROXY` |
 | Resources | `RLIMIT_DATA`, seccomp denylist, `no_new_privs` | timeout | Job Object memory and process limits |
 | Cleanup | process-group kill | process-group kill | Job Object kill-on-close |
 
-Every layer that applied is reported in `isolation` (`oxcage sandbox run -v`, MCP results, audit log). With `backend = "auto"` a layer the host refuses (for example unprivileged user namespaces disabled by AppArmor) is skipped and reported; `backend = "native"` fails instead. On Windows and on Linux with allowed hosts, egress filtering relies on clients honouring the proxy variables; use `backend = "container"` or a Linux host with no allowed hosts when that is not enough.
+Every layer that applied is reported in `isolation` (`oxcage sandbox run -v`, MCP results, audit log). On Linux, `auto` and `native` fail closed when user namespaces are unavailable (for example disabled by AppArmor); set `backend = "container"` or, to run unisolated on purpose, `backend = "none"`. On macOS and Windows `auto` still skips a layer the host refuses and reports it. On Windows and on Linux with allowed hosts, egress filtering relies on clients honouring the proxy variables; use `backend = "container"` or a Linux host with no allowed hosts when that is not enough.
 
 ## CLI reference
 
