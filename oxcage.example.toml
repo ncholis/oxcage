@@ -139,6 +139,16 @@ deny = ["*delete*", "*shell*", "*exec*"]
 # Pin every upstream tool definition (description + schema) on first sight in this
 # file. A tool that changes later is hidden and refused until its entry is removed.
 pin_file = ""
+# Several servers instead of `upstream`: tools are exposed as <name>__<tool> and every
+# rule below uses that name. Give each either `url` (Streamable-HTTP) or `command`
+# (stdio child; runs as your user outside the sandbox with a scrubbed environment).
+# [[mcp.servers]]
+# name = "files"
+# command = ["npx", "-y", "@modelcontextprotocol/server-filesystem", "/work"]
+# env_allow = ["HOME"]
+# [[mcp.servers]]
+# name = "web"
+# url = "http://127.0.0.1:9000/mcp"
 # Tools that need an operator's OK. The first call is refused with an approval id; after
 # `oxcage approvals approve <id>` an identical retry passes once. Needs
 # gateway.admin_key_env.

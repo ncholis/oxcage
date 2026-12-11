@@ -1059,6 +1059,23 @@ mod native {
             c
         };
         configure(&mut cmd, Some(env), work_dir, mode);
+        // A memory or process cap is not possible without root here: Darwin does not enforce
+        // RLIMIT_DATA/AS reliably and RLIMIT_NPROC counts the whole user, so only core dumps
+        // (which could hold secrets) are switched off.
+        // SAFETY: the closure only calls setrlimit, which is async-signal-safe.
+        unsafe {
+            cmd.pre_exec(|| {
+                let no_core = libc::rlimit {
+                    rlim_cur: 0,
+                    rlim_max: 0,
+                };
+                if libc::setrlimit(libc::RLIMIT_CORE, &no_core) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        isolation.push("macos:core-dumps-off".into());
         let child = cmd.spawn().with_context(|| format!("starting {program}"))?;
         let k = Killer::for_child(&child);
         Ok((child, k))

@@ -75,6 +75,15 @@ Each release archive has a `.sha256` file and a GitHub build-provenance attestat
 gh attestation verify oxcage-x86_64-unknown-linux-gnu.tar.gz --repo ncholis/oxcage
 ```
 
+Archives are also signed keyless with cosign; the bundle is `<archive>.sigstore.json`:
+
+```sh
+cosign verify-blob --bundle oxcage-x86_64-unknown-linux-gnu.tar.gz.sigstore.json \
+  --certificate-identity-regexp "^https://github.com/ncholis/oxcage/" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  oxcage-x86_64-unknown-linux-gnu.tar.gz
+```
+
 Archives and `.sha256` files for every target are on [GitHub Releases](https://github.com/ncholis/oxcage/releases). Pin a version with `OXCAGE_VERSION=v0.1.0` for either installer.
 
 ## Quickstart
@@ -144,6 +153,7 @@ oxcage audit --kind mcp_tool_call -n 20
 | `budget.state_file` | empty | JSON file that keeps usage across restarts (saved every 2 s and on shutdown). |
 | `[budget.keys.<name>]` | none | Per-key override. Over-limit requests get HTTP 429 `budget_exceeded`. |
 | `mcp.upstream` | empty | Streamable-HTTP MCP server for allowed calls. Empty: oxcage serves only sandbox tools. |
+| `[[mcp.servers]]` `name`, `url` or `command`, `env_allow`, `env` | none | Several upstreams instead of `mcp.upstream` (the two cannot be combined). Tools appear as `<name>__<tool>` and every rule uses that name. `command` starts a stdio server as a child process, with a scrubbed environment, outside the sandbox. One request at a time per server; `tools/list` is not paginated. |
 | `mcp.allow`, `mcp.deny` | read/list/search/get, delete/shell/exec | Tool name globs. Deny wins. |
 | `mcp.default_action` | `deny` | For tools matching neither list. |
 | `[[mcp.rules]]` `tool`, `arg`, `allow_match`, `deny_match`, `max_len` | none | Argument checks for calls the lists allow. Every string under `arg` (`a.b` reaches into objects) must match an `allow_match` glob, match no `deny_match` glob and fit `max_len`. A missing argument skips the rule. |

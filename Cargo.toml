@@ -7,6 +7,11 @@ rust-version.workspace = true
 license.workspace = true
 publish = false
 
+[[bin]]
+name = "mock_mcp_stdio"
+path = "tests/bin/mock_mcp_stdio.rs"
+test = false
+
 [[test]]
 name = "e2e_control_plane"
 path = "tests/e2e_control_plane.rs"

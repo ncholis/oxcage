@@ -4,6 +4,7 @@ pub mod approvals;
 pub mod cache;
 pub mod llm_proxy;
 pub mod mcp_firewall;
+pub mod mcp_upstream;
 pub mod metrics;
 pub mod pins;
 pub mod resilience;
@@ -79,6 +80,7 @@ pub struct AppState {
     pub pins: Pins,
     pub approvals: Approvals,
     pub cache: Cache,
+    pub mcp_pool: mcp_upstream::Pool,
     pub audit: AuditLogger,
     pub http: reqwest::Client,
     /// Set by `oxcage up`: MCP sandbox tools run locally instead of being refused.
@@ -104,6 +106,7 @@ impl AppState {
             pins: Pins::default(),
             approvals: Approvals::default(),
             cache: Cache::default(),
+            mcp_pool: Default::default(),
             sandbox_tools,
             live: RwLock::new(Arc::new(live)),
         }))

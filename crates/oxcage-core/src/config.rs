@@ -52,6 +52,32 @@ impl Config {
                 bail!("routing.fallback names unknown provider '{name}'");
             }
         }
+        if !self.mcp.servers.is_empty() && !self.mcp.upstream.trim().is_empty() {
+            bail!("mcp.upstream and [[mcp.servers]] cannot be combined");
+        }
+        let mut names = std::collections::HashSet::new();
+        for s in &self.mcp.servers {
+            let ok = !s.name.is_empty()
+                && !s.name.contains("__")
+                && s.name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-');
+            if !ok {
+                bail!(
+                    "mcp.servers name '{}' must be letters, digits or '-', without '__'",
+                    s.name
+                );
+            }
+            if !names.insert(s.name.as_str()) {
+                bail!("duplicate mcp server '{}'", s.name);
+            }
+            if s.url.trim().is_empty() == s.command.is_empty() {
+                bail!(
+                    "mcp server '{}' needs exactly one of url or command",
+                    s.name
+                );
+            }
+        }
         if !self.mcp.require_approval.is_empty() && self.gateway.admin_key_env.is_empty() {
             bail!(
                 "mcp.require_approval needs gateway.admin_key_env, or the agent could approve its own calls"
@@ -311,6 +337,8 @@ pub enum PolicyAction {
 pub struct McpConfig {
     /// Streamable-HTTP MCP endpoint receiving allowed calls. Empty: only sandbox tools are served.
     pub upstream: String,
+    /// Several upstream servers, exposed as `<name>__<tool>`. Mutually exclusive with `upstream`.
+    pub servers: Vec<McpServer>,
     pub default_action: PolicyAction,
     pub allow: Vec<String>,
     pub deny: Vec<String>,
@@ -336,6 +364,7 @@ impl Default for McpConfig {
     fn default() -> Self {
         Self {
             upstream: String::new(),
+            servers: Vec::new(),
             default_action: PolicyAction::Deny,
             allow: Vec::new(),
             deny: Vec::new(),
@@ -348,6 +377,21 @@ impl Default for McpConfig {
             pin_file: String::new(),
         }
     }
+}
+
+/// One upstream MCP server: Streamable-HTTP (`url`) or a stdio child process (`command`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct McpServer {
+    /// Prefix for the server's tools: `<name>__<tool>`. Letters, digits, `-`, no `__`.
+    pub name: String,
+    pub url: String,
+    /// argv of a stdio server. It runs as oxcage's user, outside the sandbox, with a scrubbed environment.
+    pub command: Vec<String>,
+    /// Host variables passed to a stdio server (PATH and the OS basics are always passed).
+    pub env_allow: Vec<String>,
+    /// Extra variables for a stdio server.
+    pub env: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]

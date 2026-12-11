@@ -215,6 +215,9 @@ pub async fn handle(State(st): State<Arc<AppState>>, headers: HeaderMap, body: B
         }
     }
 
+    if !live.cfg.mcp.servers.is_empty() {
+        return multi(&st, id, &method, &msg).await;
+    }
     if upstream.is_empty() {
         return local_server(&st, id, &method);
     }
@@ -244,6 +247,104 @@ fn local_server(st: &AppState, id: Option<Value>, method: &str) -> Response {
         "tools/list" => rpc_result(id, json!({"tools": local_tools(st)})),
         "tools/call" => rpc_error(id, -32002, "no MCP upstream configured for this tool"),
         _ => rpc_error(id, -32601, &format!("method '{method}' not found")),
+    }
+}
+
+/// Applies pinning, policy and the injection scan to a tool list, then adds the sandbox tools.
+fn filter_tools(st: &AppState, tools: &mut Vec<Value>) {
+    let live = st.live();
+    let pin = live.cfg.mcp.pin_file.trim();
+    let changed = if pin.is_empty() {
+        Vec::new()
+    } else {
+        st.pins.observe(pin, tools)
+    };
+    if !changed.is_empty() {
+        st.audit.log("mcp_tool_changed", json!({"tools": changed}));
+    }
+    tools.retain(|t| {
+        let name = t["name"].as_str().unwrap_or_default();
+        let flagged = scan_hit(st, &live, "tool_definition", name, t);
+        decide(&live.cfg.mcp, false, name) == Decision::Allow
+            && !changed.iter().any(|c| c == name)
+            && !(flagged && live.cfg.mcp.scan == ScanMode::Block)
+    });
+    tools.extend(local_tools(st));
+}
+
+/// Several upstream servers: the gateway answers the handshake itself, merges `tools/list`
+/// with `<server>__` prefixes and routes `tools/call` by that prefix.
+async fn multi(st: &AppState, id: Option<Value>, method: &str, msg: &Value) -> Response {
+    let Some(id) = id else {
+        return StatusCode::ACCEPTED.into_response();
+    };
+    let live = st.live();
+    let servers = &live.cfg.mcp.servers;
+    match method {
+        "tools/list" => {
+            let mut tools = Vec::new();
+            for s in servers {
+                let reply = st
+                    .mcp_pool
+                    .get(s, &st.http)
+                    .request("tools/list", json!({}))
+                    .await;
+                match reply {
+                    Ok(r) => {
+                        for t in r["result"]["tools"].as_array().into_iter().flatten() {
+                            let mut t = t.clone();
+                            t["name"] = json!(format!(
+                                "{}__{}",
+                                s.name,
+                                t["name"].as_str().unwrap_or_default()
+                            ));
+                            tools.push(t);
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(server = %s.name, error = %e, "MCP server unavailable")
+                    }
+                }
+            }
+            filter_tools(st, &mut tools);
+            rpc_result(id, json!({"tools": tools}))
+        }
+        "tools/call" => {
+            let name = msg["params"]["name"].as_str().unwrap_or_default();
+            let Some((srv, tool)) = name.split_once("__") else {
+                return rpc_error(id, -32602, "tool names are <server>__<tool>");
+            };
+            let Some(s) = servers.iter().find(|s| s.name == srv) else {
+                return rpc_error(id, -32602, &format!("unknown MCP server '{srv}'"));
+            };
+            let mut params = msg["params"].clone();
+            params["name"] = json!(tool);
+            match st
+                .mcp_pool
+                .get(s, &st.http)
+                .request("tools/call", params)
+                .await
+            {
+                Ok(mut reply) => {
+                    if let Some(r) = reply.get("result")
+                        && scan_hit(st, &live, "tool_result", name, r)
+                        && live.cfg.mcp.scan == ScanMode::Block
+                    {
+                        return rpc_error(
+                            id,
+                            -32005,
+                            &format!(
+                                "oxcage: result of '{name}' withheld: possible prompt injection"
+                            ),
+                        );
+                    }
+                    reply["id"] = id;
+                    axum::Json(reply).into_response()
+                }
+                Err(e) => rpc_error(id, -32003, &format!("MCP server '{srv}': {e}")),
+            }
+        }
+        _ => local_server(st, Some(id), method),
     }
 }
 
@@ -328,24 +429,7 @@ async fn forward(
         match serde_json::from_slice::<Value>(&bytes) {
             Ok(mut v) => {
                 if let Some(tools) = v.pointer_mut("/result/tools").and_then(Value::as_array_mut) {
-                    let live = st.live();
-                    let pin = live.cfg.mcp.pin_file.trim();
-                    let changed = if pin.is_empty() {
-                        Vec::new()
-                    } else {
-                        st.pins.observe(pin, tools)
-                    };
-                    if !changed.is_empty() {
-                        st.audit.log("mcp_tool_changed", json!({"tools": changed}));
-                    }
-                    tools.retain(|t| {
-                        let name = t["name"].as_str().unwrap_or_default();
-                        let flagged = scan_hit(st, &live, "tool_definition", name, t);
-                        decide(&live.cfg.mcp, false, name) == Decision::Allow
-                            && !changed.iter().any(|c| c == name)
-                            && !(flagged && live.cfg.mcp.scan == ScanMode::Block)
-                    });
-                    tools.extend(local_tools(st));
+                    filter_tools(st, tools);
                 }
                 Body::from(v.to_string())
             }

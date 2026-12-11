@@ -1,0 +1,28 @@
+[package]
+name = "oxcage-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+oxcage-core = { path = "../crates/oxcage-core" }
+serde_json = "1"
+
+# Keeps cargo from treating this crate as part of the main workspace.
+[workspace]
+
+[[bin]]
+name = "redactor"
+path = "fuzz_targets/redactor.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "glob_and_scan"
+path = "fuzz_targets/glob_and_scan.rs"
+test = false
+doc = false

@@ -49,14 +49,18 @@ actually applied.
   example AppArmor on recent Ubuntu), `auto` and `native` refuse to run rather than
   run unisolated. There is no `/proc` inside the sandbox. The seccomp filter is a
   denylist.
-- **macOS relies on `sandbox-exec`,** which Apple has deprecated, and has no
-  memory or process limit.
+- **macOS relies on `sandbox-exec`,** which Apple has deprecated. It has no memory or process limit: Darwin does not enforce `RLIMIT_DATA` or `RLIMIT_AS` reliably and `RLIMIT_NPROC` counts the whole user, so only the timeout and a core-dump ban apply.
 - **Same-user kernel exploits are out of scope.** A kernel bug reachable from the
   sandbox defeats every layer above.
+- **stdio MCP servers are not sandboxed.** A `command` in `[[mcp.servers]]` runs as the oxcage user with a scrubbed environment; you are trusting that program. oxcage polices what the agent sends it and what comes back, not what the server does on the host.
 - **State is not shared between gateway processes.** Budgets and rate limits are
   per process.
 - **Client keys are compared in constant time, but there is no rate limiting on
   failed authentication** and no TLS: bind to loopback or put a TLS proxy in front.
+
+## Testing
+
+Unit and end-to-end tests run in CI on Linux, macOS and Windows. `fuzz/` holds cargo-fuzz targets for the redactor, glob matching and the injection scan; the `Fuzz` workflow runs them weekly. A fuzz crash is a bug to report.
 
 ## Reporting a vulnerability
 

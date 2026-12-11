@@ -1094,3 +1094,84 @@ async fn injection_scan_audits_in_warn_mode_and_withholds_in_block_mode() {
     assert!(names(&listed).contains(&"read_file".to_string()));
     assert_eq!(call().await["error"]["code"], -32005);
 }
+
+#[tokio::test]
+async fn several_mcp_servers_are_namespaced_policed_and_routed() {
+    use oxcage_core::config::McpServer;
+    let dir = tempfile::tempdir().unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let http_addr = spawn(
+        Router::new()
+            .route("/mcp", post(mock_mcp))
+            .with_state(calls.clone()),
+    )
+    .await;
+    let mut cfg = config(dir.path());
+    cfg.mcp.servers = vec![
+        McpServer {
+            name: "web".into(),
+            url: format!("http://{http_addr}/mcp"),
+            ..Default::default()
+        },
+        McpServer {
+            name: "local".into(),
+            command: vec![env!("CARGO_BIN_EXE_mock_mcp_stdio").into()],
+            ..Default::default()
+        },
+    ];
+    cfg.mcp.allow = vec!["web__read_*".into(), "local__echo".into()];
+    let gw = spawn(router(AppState::new(cfg.clone(), false).unwrap())).await;
+
+    let listed = mcp(gw, "tools/list", json!({})).await;
+    let mut names: Vec<&str> = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        ["local__echo", "web__read_file"],
+        "prefixed, filtered by policy"
+    );
+
+    let http = mcp(
+        gw,
+        "tools/call",
+        json!({"name": "web__read_file", "arguments": {}}),
+    )
+    .await;
+    assert_eq!(http["result"]["content"][0]["text"], "upstream ok");
+    let stdio = mcp(
+        gw,
+        "tools/call",
+        json!({"name": "local__echo", "arguments": {}}),
+    )
+    .await;
+    assert_eq!(stdio["result"]["content"][0]["text"], "stdio ok");
+    assert_eq!(stdio["id"], 7, "the caller's id comes back");
+    let denied = mcp(
+        gw,
+        "tools/call",
+        json!({"name": "local__delete_all", "arguments": {}}),
+    )
+    .await;
+    assert_eq!(denied["error"]["code"], -32001);
+    let unknown = mcp(
+        gw,
+        "tools/call",
+        json!({"name": "nope__echo", "arguments": {}}),
+    )
+    .await;
+    assert_ne!(unknown["error"]["code"], json!(null), "{unknown}");
+
+    cfg.mcp.upstream = "http://x/mcp".into();
+    assert!(
+        cfg.validate().is_err(),
+        "upstream and servers are exclusive"
+    );
+    cfg.mcp.upstream.clear();
+    cfg.mcp.servers[0].name = "bad__name".into();
+    assert!(cfg.validate().is_err());
+}

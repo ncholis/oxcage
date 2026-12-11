@@ -338,3 +338,48 @@ mod tests {
         assert_eq!(out, "id [[OXC_EMPLOYEE_ID_1]]");
     }
 }
+
+#[cfg(test)]
+mod robustness {
+    use super::*;
+
+    /// Cheap stand-in for the cargo-fuzz target: odd mixed input must not panic,
+    /// and what the redactor hides must come back.
+    #[test]
+    fn arbitrary_text_round_trips_through_redaction() {
+        let r = Redactor::new(&RedactionConfig::default()).unwrap();
+        let pieces = [
+            "a",
+            " ",
+            "\n",
+            "é",
+            "😀",
+            "@",
+            ".",
+            "-",
+            "0",
+            "1",
+            "4111111111111111",
+            "3201234501900001",
+            "bob@example.com",
+            "sk-ant-abcdefghijklmnopqrstuvwxyz",
+            "+62 812 3456 7890",
+            "Bearer abc.def",
+            "[[",
+            "]]",
+        ];
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        for _ in 0..2000 {
+            let mut text = String::new();
+            for _ in 0..(seed % 12 + 1) {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                text.push_str(pieces[(seed >> 33) as usize % pieces.len()]);
+            }
+            let mut vault = Vault::default();
+            let redacted = r.redact(&text, &mut vault);
+            assert_eq!(vault.rehydrate(&redacted), text, "{text:?}");
+        }
+    }
+}

@@ -43,7 +43,7 @@ llm = ChatOpenAI(model="gpt-4o-mini", base_url="http://127.0.0.1:8787/v1", api_k
 
 ## MCP clients
 
-Register `http://127.0.0.1:8787/mcp` as a Streamable-HTTP server. Set `mcp.upstream` to the real server; oxcage then filters `tools/list`, checks every `tools/call` against `mcp.allow`, `mcp.deny`, `[[mcp.rules]]`, `mcp.require_approval` and the injection scan, and writes one audit record per call.
+Register `http://127.0.0.1:8787/mcp` as a Streamable-HTTP server. Set `mcp.upstream` (or several `[[mcp.servers]]`, HTTP or stdio, exposed as `<name>__<tool>`) to the real server(s); oxcage then filters `tools/list`, checks every `tools/call` against `mcp.allow`, `mcp.deny`, `[[mcp.rules]]`, `mcp.require_approval` and the injection scan, and writes one audit record per call.
 
 ### Approving risky tools
 
