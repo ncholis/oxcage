@@ -1,0 +1,22 @@
+[package]
+name = "oxcage-core"
+description = "Config schema, PII/secret redaction, budget tracking and JSONL audit logging for oxcage."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords = ["ai", "security", "pii", "redaction", "mcp"]
+categories = ["development-tools", "web-programming"]
+
+[dependencies]
+anyhow.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

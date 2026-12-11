@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="360" viewBox="0 0 1200 360" role="img" aria-labelledby="t d">
+  <title id="t">oxcage</title>
+  <desc id="d">AI and MCP security gateway and cross-platform agent sandbox in one Rust binary. An isometric wireframe cage holds an orange core block; a signal line enters marked PII scrubbed and leaves marked sandboxed.</desc>
+  <defs>
+    <pattern id="minor" width="24" height="24" patternUnits="userSpaceOnUse">
+      <path d="M24 0H0V24" fill="none" stroke="#1A202C" stroke-width="1"/>
+    </pattern>
+    <pattern id="major" width="120" height="120" patternUnits="userSpaceOnUse">
+      <rect width="120" height="120" fill="url(#minor)"/>
+      <path d="M120 0H0V120" fill="none" stroke="#1A202C" stroke-width="2"/>
+    </pattern>
+  </defs>
+
+  <rect width="1200" height="360" fill="#0B0E14"/>
+  <rect width="1200" height="360" fill="url(#major)"/>
+
+  <!-- registration marks -->
+  <g stroke="#E6EDF3" stroke-opacity="0.35" stroke-width="1" fill="none">
+    <path d="M24 40V24H40M1176 40V24H1160M24 320V336H40M1176 320V336H1160"/>
+  </g>
+
+  <!-- wordmark -->
+  <g font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" fill="#E6EDF3">
+    <text x="70" y="178" font-size="88" font-weight="700" letter-spacing="-3">oxcage</text>
+    <text x="74" y="216" font-size="16" fill-opacity="0.72">AI &amp; MCP security gateway and cross-platform agent sandbox in one Rust binary.</text>
+  </g>
+  <!-- dimension line under the wordmark -->
+  <g stroke="#D97706" stroke-width="1">
+    <path d="M74 244H346M74 238V250M346 238V250"/>
+  </g>
+  <text x="74" y="266" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="11" fill="#D97706">one binary, no database, no VM</text>
+
+  <!-- signal in -->
+  <g font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="11" fill="#E6EDF3" fill-opacity="0.8">
+    <text x="704" y="170">[PII SCRUBBED]</text>
+    <text x="1000" y="170">[SANDBOXED]</text>
+  </g>
+  <g stroke="#E6EDF3" stroke-width="1.25" fill="none">
+    <path d="M700 180H822"/>
+    <path d="M978 180H1150"/>
+    <path d="M1142 175L1150 180L1142 185"/>
+  </g>
+  <rect x="696" y="176" width="8" height="8" fill="#D97706"/>
+
+  <!-- hidden cage edges -->
+  <path d="M900 180V90M900 180L822 225M900 180L978 225" stroke="#E6EDF3" stroke-opacity="0.35" stroke-width="1" stroke-dasharray="4 4" fill="none"/>
+
+  <!-- contained core -->
+  <path d="M900 144L931 162L900 180L869 162Z" fill="#F74C00"/>
+  <path d="M869 162L900 180V216L869 198Z" fill="#D97706"/>
+  <path d="M900 180L931 162V198L900 216Z" fill="#F74C00" fill-opacity="0.7"/>
+
+  <!-- cage bars on the front faces -->
+  <g stroke="#E6EDF3" stroke-width="1.25">
+    <path d="M848 150V240M874 165V255M926 165V255M952 150V240"/>
+  </g>
+
+  <!-- cage silhouette and front edges -->
+  <g stroke="#E6EDF3" stroke-width="2" stroke-linejoin="miter" fill="none">
+    <path d="M900 90L978 135V225L900 270L822 225V135Z"/>
+    <path d="M822 135L900 180L978 135M900 180V270"/>
+  </g>
+</svg>

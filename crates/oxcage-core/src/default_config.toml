@@ -1,0 +1,143 @@
+# oxcage.toml
+#
+# Written by `oxcage init`. Every key is optional: an omitted key takes the
+# value shown here. Secrets are never stored in this file; keys are read from
+# the environment variables named below.
+
+[gateway]
+# Address for the HTTP gateway (/v1/chat/completions, /v1/responses, /mcp).
+# oxcage refuses a non-loopback address unless [[gateway.clients]] is set.
+listen = "127.0.0.1:8787"
+# Upper bound for one upstream call, including a streamed body.
+request_timeout_secs = 300
+
+# Client keys. When at least one is defined, every request needs
+# `Authorization: Bearer <key>`, and usage is charged to `budget_key`.
+# Without clients, the budget key comes from the `x-oxcage-budget-key` header.
+# [[gateway.clients]]
+# key_env = "OXCAGE_CLIENT_KEY_RESEARCH"
+# budget_key = "research"
+
+[audit]
+# Append-only JSONL log of LLM calls, MCP tool decisions, sandbox runs and
+# egress decisions. Empty string disables it.
+path = "oxcage-audit.jsonl"
+
+[redaction]
+enabled = true
+# Put the original values back into responses before they reach the client.
+rehydrate_responses = true
+# Built-in detectors, run in this fixed order.
+detectors = [
+  "anthropic_key",
+  "openai_key",
+  "aws_key",
+  "github_token",
+  "bearer_token",
+  "email",
+  "nik",          # Indonesian national ID, structure-checked
+  "credit_card",  # Luhn-checked
+  "phone",
+]
+
+# Extra detectors. The name becomes the placeholder label: [[OXC_EMPLOYEE_ID_1]].
+# [[redaction.custom]]
+# name = "employee_id"
+# pattern = "EMP-[0-9]{6}"
+
+# Every provider is called through its OpenAI-compatible endpoint.
+# kind: openai | anthropic | gemini | ollama | openai_compatible
+# Prices are USD per million tokens and drive the budget limits.
+[[providers]]
+name = "openai"
+kind = "openai"
+api_key_env = "OPENAI_API_KEY"
+models = ["gpt-*", "o1*", "o3*", "o4*"]
+input_usd_per_mtok = 2.50
+output_usd_per_mtok = 10.00
+
+[[providers]]
+name = "anthropic"
+kind = "anthropic"
+api_key_env = "ANTHROPIC_API_KEY"
+models = ["claude-*"]
+input_usd_per_mtok = 3.00
+output_usd_per_mtok = 15.00
+
+[[providers]]
+name = "gemini"
+kind = "gemini"
+api_key_env = "GEMINI_API_KEY"
+models = ["gemini-*"]
+input_usd_per_mtok = 1.25
+output_usd_per_mtok = 10.00
+
+[[providers]]
+name = "local"
+kind = "ollama"
+base_url = "http://127.0.0.1:11434/v1"
+models = ["llama*", "qwen*", "mistral*"]
+
+[routing]
+# Provider order. On a network error, 429 or 5xx the gateway tries the next
+# provider that serves the model. Empty means the [[providers]] order.
+fallback = ["openai", "anthropic", "gemini", "local"]
+
+# When every provider failed a model, retry with these models in order.
+[routing.model_fallbacks]
+# "gpt-4o" = ["claude-sonnet-4-5", "llama3.1"]
+
+[budget]
+# Default limits per budget key. 0 means unlimited.
+max_tokens = 0
+max_usd = 0.0
+
+# [budget.keys.research]
+# max_tokens = 2000000
+# max_usd = 25.0
+
+[mcp]
+# Streamable-HTTP MCP server that receives allowed tool calls.
+# Empty: oxcage answers MCP itself and serves only the sandbox tools.
+upstream = ""
+# Decision for tools matched by neither list: "allow" or "deny".
+default_action = "deny"
+allow = ["read_*", "list_*", "search_*", "get_*"]
+# Deny rules win over allow rules.
+deny = ["*delete*", "*shell*", "*exec*"]
+# Tools oxcage executes itself inside the sandbox when started with `oxcage up`.
+# They are refused under plain `oxcage gateway`.
+sandbox_tools = ["oxcage_exec"]
+# sandbox_profile = "default"
+
+[sandbox]
+default_profile = "default"
+
+[sandbox.profiles.default]
+# Unset work_dir: a fresh temporary directory, deleted after the run.
+# work_dir = "./agent-work"
+# Host paths made read-only inside the sandbox (Linux mount namespace).
+ro_mounts = []
+# Hosts reachable through the egress proxy. Empty: no network.
+# "*.example.com" matches subdomains only.
+allow_net_hosts = []
+# Host variables passed through. Everything else is dropped.
+env_allowlist = ["PATH", "LANG", "TERM"]
+timeout_secs = 60
+max_memory_mb = 2048
+max_processes = 64
+# auto | native | container | none
+backend = "auto"
+container_runtime = "docker"
+container_image = "docker.io/library/python:3.12-slim"
+
+# Variables set inside the sandbox, after the allowlist.
+# [sandbox.profiles.default.env]
+# PYTHONDONTWRITEBYTECODE = "1"
+
+# Headers the egress proxy adds to plain-HTTP requests for loopback hosts, so
+# sandboxed code can call the oxcage gateway without holding the key.
+# [[sandbox.profiles.default.credentials]]
+# host = "127.0.0.1"
+# header = "Authorization"
+# value_env = "OXCAGE_SANDBOX_GATEWAY_AUTH"   # e.g. "Bearer <key>"

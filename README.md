@@ -1,0 +1,186 @@
+![oxcage](assets/banner.svg)
+
+[![Rust 2024](https://img.shields.io/badge/Rust-2024-F74C00?style=flat-square&logo=rust&logoColor=white)](https://doc.rust-lang.org/edition-guide/rust-2024/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-1A202C?style=flat-square)](LICENSE)
+[![CI](https://img.shields.io/github/actions/workflow/status/ncholis/oxcage/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/ncholis/oxcage/actions/workflows/ci.yml)
+[![crates.io](https://img.shields.io/crates/v/oxcage-cli?style=flat-square&color=D97706)](https://crates.io/crates/oxcage-cli)
+[![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20macOS%20%7C%20Windows-1A202C?style=flat-square)](#isolation-per-platform)
+
+oxcage is one native binary that sits between AI agents and everything they touch: an OpenAI-compatible gateway that scrubs PII and secrets before any provider sees them, falls back across providers, enforces token and dollar budgets and filters MCP tool calls through an allow/deny policy. Code the agent wants to run goes to a process sandbox with an ephemeral directory, a scrubbed environment and an egress allowlist, using the isolation each OS offers without root, Docker or a VM.
+
+```text
+                       +----------------------- oxcage gateway -----------------------+
+                       |  PII + secret redaction   MCP tool firewall   budget limits  |
+ AI agent ---HTTP----> |  /v1/chat/completions     /mcp                per key       |
+ (OpenAI SDK,          |  /v1/responses            allow / deny        tokens + USD   |
+  MCP client)          +------+----------------------------+-------------------------+
+                              |                            |
+                 redacted     |                            | oxcage_exec (oxcage up)
+                 request      v                            v
+               +---------------------------+   +------------------------------------+
+               | LLM providers, in order   |   | oxcage sandbox                     |
+               | OpenAI -> Anthropic ->    |   | FS:  ephemeral workdir, ro mounts  |
+               | Gemini -> Ollama / vLLM   |   | Net: egress proxy allowlist        |
+               | fallback on 429 / 5xx     |   | Res: memory, processes, timeout    |
+               +---------------------------+   +------------------------------------+
+                              |
+        response, placeholders restored, usage charged, JSONL audit record written
+```
+
+## Comparison
+
+|                                   | LiteLLM / Kong          | Firecracker / Docker        | oxcage                      |
+|-----------------------------------|-------------------------|-----------------------------|-----------------------------|
+| External database                 | Postgres (often Redis) for keys and spend | none          | none: TOML config + JSONL log |
+| Sandbox start                     | no sandbox              | VM boot or image pull       | process spawn, ~5 ms setup overhead |
+| Cross-platform without a daemon   | n/a                     | Linux KVM / Docker daemon   | Linux, macOS, Windows       |
+| Built-in PII and secret redaction | external guardrail (e.g. Presidio) | none             | built in, reversible        |
+| MCP tool firewall                 | MCP proxying in recent releases, separate policy setup | none | allow/deny + audit per call |
+| Deployment                        | Python service or gateway cluster | daemon + images   | single native binary        |
+
+The setup overhead figure is measured: `oxcage sandbox run -- cmd /C exit 0` reports 53 ms against 48 ms for the bare command on Windows 11.
+
+## Installation
+
+Linux and macOS (x86_64, aarch64), checksum-verified:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/ncholis/oxcage/main/install.sh | sh
+```
+
+Windows (installs to `%USERPROFILE%\.local\bin` and adds it to the user `PATH`):
+
+```powershell
+irm https://raw.githubusercontent.com/ncholis/oxcage/main/install.ps1 | iex
+```
+
+Prebuilt binary through cargo:
+
+```sh
+cargo binstall oxcage-cli
+```
+
+From source:
+
+```sh
+cargo install oxcage-cli --locked
+```
+
+Archives and `.sha256` files for every target are on [GitHub Releases](https://github.com/ncholis/oxcage/releases). Pin a version with `OXCAGE_VERSION=v0.1.0` for either installer.
+
+## Quickstart
+
+```sh
+oxcage init                       # writes a documented oxcage.toml
+export OPENAI_API_KEY=sk-...      # keys stay in the environment
+oxcage up                         # gateway on 127.0.0.1:8787, MCP sandbox tools on
+```
+
+Point any OpenAI client at the gateway:
+
+```sh
+curl http://127.0.0.1:8787/v1/chat/completions \
+  -H 'content-type: application/json' \
+  -H 'x-oxcage-budget-key: research' \
+  -d '{"model":"gpt-4o-mini","messages":[{"role":"user","content":"Summarise the ticket from budi@example.com, NIK 3201234501900001"}]}'
+```
+
+The provider receives `[[OXC_EMAIL_1]]` and `[[OXC_NIK_1]]`; your client gets the original values back, streamed or not.
+
+Register `http://127.0.0.1:8787/mcp` as a Streamable-HTTP MCP server. Tool calls are checked against `[mcp]` rules, logged, and either forwarded to `mcp.upstream`, refused with JSON-RPC error `-32001`, or, for `oxcage_exec`, run in the sandbox:
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"tools/call",
+ "params":{"name":"oxcage_exec","arguments":{"language":"python","code":"print(2**64)"}}}
+```
+
+Run something untrusted directly:
+
+```sh
+oxcage sandbox run -v --timeout 30 --allow-net pypi.org --allow-net files.pythonhosted.org -- \
+  python3 -m pip download requests
+```
+
+Read what happened:
+
+```sh
+oxcage audit --kind mcp_tool_call -n 20
+```
+
+## Configuration reference
+
+`oxcage init` writes [`oxcage.example.toml`](oxcage.example.toml) with every key documented. Every key is optional.
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `gateway.listen` | `127.0.0.1:8787` | Bind address. Non-loopback requires `[[gateway.clients]]`. |
+| `gateway.request_timeout_secs` | `300` | Limit per upstream call, streamed body included. |
+| `[[gateway.clients]]` `key_env`, `budget_key` | none | Client keys (from env) and the budget each is charged to. Without clients the `x-oxcage-budget-key` header picks the budget. |
+| `audit.path` | `oxcage-audit.jsonl` | Append-only log; empty disables it. |
+| `redaction.enabled` | `true` | Scrub request bodies before they leave. |
+| `redaction.rehydrate_responses` | `true` | Restore original values in responses. |
+| `redaction.detectors` | all | `anthropic_key`, `openai_key`, `aws_key`, `github_token`, `bearer_token`, `email`, `nik`, `credit_card` (Luhn), `phone`. |
+| `[[redaction.custom]]` `name`, `pattern` | none | Extra regex detectors. |
+| `[[providers]]` | OpenAI, Anthropic, Gemini, Ollama | `name`, `kind` (`openai`, `anthropic`, `gemini`, `ollama`, `openai_compatible`), `base_url`, `api_key_env`, `models` (globs), `input_usd_per_mtok`, `output_usd_per_mtok`. |
+| `routing.fallback` | provider order | Order tried on network error, 429 or 5xx. `provider/model` pins the first attempt. |
+| `routing.model_fallbacks` | none | `"gpt-4o" = ["claude-sonnet-4-5"]`: models tried after all providers failed. |
+| `budget.max_tokens`, `budget.max_usd` | `0` (unlimited) | Default limit per budget key. |
+| `[budget.keys.<name>]` | none | Per-key override. Over-limit requests get HTTP 429 `budget_exceeded`. |
+| `mcp.upstream` | empty | Streamable-HTTP MCP server for allowed calls. Empty: oxcage serves only sandbox tools. |
+| `mcp.allow`, `mcp.deny` | read/list/search/get, delete/shell/exec | Tool name globs. Deny wins. |
+| `mcp.default_action` | `deny` | For tools matching neither list. |
+| `mcp.sandbox_tools` | `["oxcage_exec"]` | Executed locally under `oxcage up`, refused under `oxcage gateway`. |
+| `sandbox.profiles.<name>` | `default` | `work_dir`, `ro_mounts`, `allow_net_hosts`, `env_allowlist`, `env`, `timeout_secs` (60), `max_memory_mb` (2048), `max_processes` (64), `backend` (`auto`, `native`, `container`, `none`), `container_runtime`, `container_image`, `credentials`. |
+
+`credentials` lets sandboxed code call the gateway without holding a key: the egress proxy adds the header to plain-HTTP requests for loopback hosts only.
+
+## Isolation per platform
+
+| Layer | Linux | macOS | Windows |
+|-------|-------|-------|---------|
+| Filesystem | user + mount namespace, read-only binds for `ro_mounts` | Seatbelt: writes only in workdir, `~/.ssh`, `~/.aws` and similar unreadable | ephemeral workdir |
+| Network | network namespace when no host is allowed, else egress proxy | Seatbelt: only the egress proxy port | egress proxy via `HTTP(S)_PROXY` |
+| Resources | `RLIMIT_DATA`, seccomp denylist, `no_new_privs` | timeout | Job Object memory and process limits |
+| Cleanup | process-group kill | process-group kill | Job Object kill-on-close |
+
+Every layer that applied is reported in `isolation` (`oxcage sandbox run -v`, MCP results, audit log). With `backend = "auto"` a layer the host refuses (for example unprivileged user namespaces disabled by AppArmor) is skipped and reported; `backend = "native"` fails instead. On Windows and on Linux with allowed hosts, egress filtering relies on clients honouring the proxy variables; use `backend = "container"` or a Linux host with no allowed hosts when that is not enough.
+
+## CLI reference
+
+```text
+oxcage [-c oxcage.toml] <command>
+
+  init [--force]                    write a documented oxcage.toml
+  gateway [--listen ADDR]           LLM proxy + MCP firewall; sandbox tools refused
+  up [--listen ADDR]                gateway with MCP sandbox tools enabled
+  sandbox run [OPTIONS] -- CMD...   run CMD in the sandbox, exit with its code
+      -p, --profile NAME            sandbox profile
+          --allow-net HOST          allow egress to HOST (repeatable, *.domain ok)
+          --ro PATH                 read-only host path (repeatable)
+          --env-allow NAME          pass a host variable through (repeatable)
+          --workdir DIR             fixed working directory
+          --timeout SECS            wall-clock limit (exit 124 when hit)
+          --memory MIB              memory limit, 0 = unlimited
+          --backend auto|native|container|none
+      -v, --verbose                 print applied isolation layers
+  audit [--kind KIND] [-n N] [--json] [--file PATH]
+```
+
+`OXCAGE_CONFIG` overrides the config path. `RUST_LOG=debug` raises log verbosity.
+
+## Workspace
+
+| Crate | Contents |
+|-------|----------|
+| `oxcage-core` | config schema, redactor and vault, budget tracker, audit logger |
+| `oxcage-gateway` | axum server, LLM proxy with SSE rehydration, MCP firewall |
+| `oxcage-sandbox` | runner, policy, egress proxy |
+| `oxcage-cli` | the `oxcage` binary |
+
+```sh
+cargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings && cargo test --workspace
+```
+
+## License
+
+MIT © 2026 ncholis

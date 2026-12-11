@@ -1,0 +1,497 @@
+//! OpenAI-compatible proxy: redact, route with fallback, stream, rehydrate, account.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use axum::body::Body;
+use axum::extract::State;
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use bytes::Bytes;
+use futures_util::{Stream, StreamExt};
+use oxcage_core::Vault;
+use oxcage_core::budget::cost_usd;
+use oxcage_core::config::ProviderConfig;
+use serde_json::{Value, json};
+
+use crate::{AppState, error_response, next_request_id};
+
+#[derive(Clone, Copy, PartialEq)]
+enum Endpoint {
+    Chat,
+    Responses,
+}
+
+pub async fn chat_completions(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    proxy(st, headers, body, Endpoint::Chat).await
+}
+
+pub async fn responses(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    proxy(st, headers, body, Endpoint::Responses).await
+}
+
+/// Providers to try, in order, each with the model name to send.
+fn candidates<'a>(
+    st: &'a AppState,
+    model: &str,
+    ep: Endpoint,
+) -> Vec<(&'a ProviderConfig, String)> {
+    let providers = &st.cfg.providers;
+    let order: Vec<&ProviderConfig> = if st.cfg.routing.fallback.is_empty() {
+        providers.iter().collect()
+    } else {
+        st.cfg
+            .routing
+            .fallback
+            .iter()
+            .filter_map(|n| providers.iter().find(|p| &p.name == n))
+            .collect()
+    };
+    let usable = |p: &ProviderConfig| ep == Endpoint::Chat || p.supports_responses();
+
+    let mut out = Vec::new();
+    // "provider/model" pins the first attempt to one provider.
+    if let Some((name, m)) = model.split_once('/')
+        && let Some(p) = providers.iter().find(|p| p.name == name)
+        && usable(p)
+    {
+        out.push((p, m.to_string()));
+    } else {
+        out.extend(
+            order
+                .iter()
+                .filter(|p| p.serves(model) && usable(p))
+                .map(|p| (*p, model.to_string())),
+        );
+    }
+    for m in st
+        .cfg
+        .routing
+        .model_fallbacks
+        .get(model)
+        .into_iter()
+        .flatten()
+    {
+        out.extend(
+            order
+                .iter()
+                .filter(|p| p.serves(m) && usable(p))
+                .map(|p| (*p, m.clone())),
+        );
+    }
+    out
+}
+
+async fn proxy(st: Arc<AppState>, headers: HeaderMap, body: Bytes, ep: Endpoint) -> Response {
+    let started = Instant::now();
+    let request_id = next_request_id();
+    let key = match st.authorize(&headers) {
+        Ok(k) => k,
+        Err(r) => return r,
+    };
+    if let Err(e) = st.budget.check(&key) {
+        st.audit.log(
+            "budget_denied",
+            json!({"request_id": request_id, "budget_key": key}),
+        );
+        return error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "budget_exceeded",
+            &e.to_string(),
+        );
+    }
+    let mut req: Value = match serde_json::from_slice(&body) {
+        Ok(v @ Value::Object(_)) => v,
+        _ => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "body must be a JSON object",
+            );
+        }
+    };
+    let Some(model) = req["model"].as_str().map(str::to_owned) else {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "missing 'model'",
+        );
+    };
+    let stream = req["stream"].as_bool() == Some(true);
+    let mut vault = Vault::default();
+    if st.cfg.redaction.enabled {
+        st.redactor.redact_json(&mut req, &mut vault);
+    }
+    if stream && ep == Endpoint::Chat {
+        req["stream_options"]["include_usage"] = Value::Bool(true);
+    }
+
+    let routes = candidates(&st, &model, ep);
+    if routes.is_empty() {
+        return error_response(
+            StatusCode::NOT_FOUND,
+            "model_not_found",
+            &format!("no configured provider serves '{model}'"),
+        );
+    }
+    let path = match ep {
+        Endpoint::Chat => "chat/completions",
+        Endpoint::Responses => "responses",
+    };
+    let timeout = Duration::from_secs(st.cfg.gateway.request_timeout_secs.max(1));
+    let mut failed: Vec<String> = Vec::new();
+    let mut last: Option<(StatusCode, Bytes)> = None;
+
+    for (provider, upstream_model) in routes {
+        req["model"] = Value::String(upstream_model.clone());
+        let url = format!("{}/{path}", provider.base_url().trim_end_matches('/'));
+        let mut rb = st.http.post(&url).json(&req).timeout(timeout);
+        if let Some(k) = provider.api_key() {
+            rb = rb.bearer_auth(k);
+        }
+        match rb.send().await {
+            Ok(resp)
+                if resp.status() == StatusCode::TOO_MANY_REQUESTS
+                    || resp.status().is_server_error() =>
+            {
+                tracing::warn!(provider = %provider.name, status = %resp.status(), "upstream failed, falling back");
+                failed.push(provider.name.clone());
+                let status = resp.status();
+                last = Some((status, resp.bytes().await.unwrap_or_default()));
+            }
+            Ok(resp) => {
+                let done = Completion {
+                    st: st.clone(),
+                    request_id,
+                    key,
+                    provider: provider.name.clone(),
+                    model: upstream_model,
+                    prices: (provider.input_usd_per_mtok, provider.output_usd_per_mtok),
+                    status: resp.status().as_u16(),
+                    fallback_from: failed,
+                    redactions: serde_json::to_value(vault.counts()).unwrap_or_default(),
+                    started,
+                };
+                return relay(resp, vault, done).await;
+            }
+            Err(e) => {
+                tracing::warn!(provider = %provider.name, error = %e, "upstream unreachable, falling back");
+                failed.push(provider.name.clone());
+            }
+        }
+    }
+
+    st.audit.log(
+        "llm_request",
+        json!({
+            "request_id": request_id, "budget_key": key, "model": model,
+            "status": "all_providers_failed", "fallback_from": failed,
+            "redactions": vault.counts(), "latency_ms": started.elapsed().as_millis() as u64,
+        }),
+    );
+    match last {
+        Some((status, body)) => Response::builder()
+            .status(status)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body))
+            .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response()),
+        None => error_response(
+            StatusCode::BAD_GATEWAY,
+            "upstream_error",
+            &format!("all providers failed: {}", failed.join(", ")),
+        ),
+    }
+}
+
+/// Accounting and audit for one successful upstream call. Runs exactly once:
+/// directly for buffered bodies, from the stream tap's `Drop` for SSE.
+struct Completion {
+    st: Arc<AppState>,
+    request_id: String,
+    key: String,
+    provider: String,
+    model: String,
+    prices: (f64, f64),
+    status: u16,
+    fallback_from: Vec<String>,
+    redactions: Value,
+    started: Instant,
+}
+
+impl Completion {
+    fn finish(self, usage: Option<(u64, u64)>, streamed: bool) {
+        let (input, output) = usage.unwrap_or_default();
+        let usd = cost_usd(input, output, self.prices.0, self.prices.1);
+        self.st.budget.record(&self.key, input + output, usd);
+        self.st.audit.log(
+            "llm_request",
+            json!({
+                "request_id": self.request_id, "budget_key": self.key,
+                "provider": self.provider, "model": self.model, "status": self.status,
+                "stream": streamed, "input_tokens": input, "output_tokens": output,
+                "cost_usd": usd, "fallback_from": self.fallback_from,
+                "redactions": self.redactions,
+                "latency_ms": self.started.elapsed().as_millis() as u64,
+            }),
+        );
+    }
+}
+
+/// Token usage from a chat-completions, responses or stream event body.
+fn usage_of(v: &Value) -> Option<(u64, u64)> {
+    let u = v
+        .get("usage")
+        .filter(|u| u.is_object())
+        .or_else(|| v.get("response")?.get("usage"))?;
+    let field = |a: &str, b: &str| u[a].as_u64().or(u[b].as_u64()).unwrap_or(0);
+    Some((
+        field("prompt_tokens", "input_tokens"),
+        field("completion_tokens", "output_tokens"),
+    ))
+}
+
+async fn relay(resp: reqwest::Response, vault: Vault, done: Completion) -> Response {
+    let status = resp.status();
+    let content_type = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .cloned()
+        .unwrap_or(HeaderValue::from_static("application/json"));
+    let provider = HeaderValue::from_str(&done.provider).ok();
+    let request_id = HeaderValue::from_str(&done.request_id).ok();
+    let rehydrate = done.st.cfg.redaction.rehydrate_responses && !vault.is_empty();
+    let is_sse = content_type
+        .to_str()
+        .is_ok_and(|c| c.starts_with("text/event-stream"));
+
+    let body = if is_sse {
+        Body::from_stream(sse_tap(
+            resp.bytes_stream(),
+            SseTap {
+                done: Some(done),
+                vault,
+                rehydrate,
+                buf: Vec::new(),
+                pending: HashMap::new(),
+                usage: None,
+            },
+        ))
+    } else {
+        let bytes = match resp.bytes().await {
+            Ok(b) => b,
+            Err(e) => {
+                return error_response(StatusCode::BAD_GATEWAY, "upstream_error", &e.to_string());
+            }
+        };
+        let parsed: Option<Value> = serde_json::from_slice(&bytes).ok();
+        done.finish(parsed.as_ref().and_then(usage_of), false);
+        match parsed {
+            Some(mut v) if rehydrate => {
+                vault.rehydrate_json(&mut v);
+                Body::from(v.to_string())
+            }
+            _ => Body::from(bytes),
+        }
+    };
+
+    let mut out = Response::new(body);
+    *out.status_mut() = status;
+    let h = out.headers_mut();
+    h.insert(header::CONTENT_TYPE, content_type);
+    if let Some(p) = provider {
+        h.insert("x-oxcage-provider", p);
+    }
+    if let Some(r) = request_id {
+        h.insert("x-oxcage-request-id", r);
+    }
+    out
+}
+
+/// Watches an SSE stream for usage and, when the request had redactions,
+/// rewrites events to restore original values. Without redactions every
+/// upstream chunk is forwarded as the same `Bytes` buffer.
+struct SseTap {
+    done: Option<Completion>,
+    vault: Vault,
+    rehydrate: bool,
+    buf: Vec<u8>,
+    /// Per-choice text held back because it may end in a partial placeholder.
+    pending: HashMap<u64, String>,
+    usage: Option<(u64, u64)>,
+}
+
+impl Drop for SseTap {
+    fn drop(&mut self) {
+        if let Some(done) = self.done.take() {
+            done.finish(self.usage, true);
+        }
+    }
+}
+
+fn event_end(buf: &[u8]) -> Option<usize> {
+    let lf = buf.windows(2).position(|w| w == b"\n\n").map(|i| i + 2);
+    let crlf = buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4);
+    match (lf, crlf) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+/// Start of a trailing fragment that could grow into `[[OXC_..]]`.
+fn holdback_start(s: &str) -> usize {
+    if let Some(i) = s.rfind("[[")
+        && !s[i..].contains("]]")
+        && s.len() - i < 64
+    {
+        return i;
+    }
+    if s.ends_with('[') {
+        s.len() - 1
+    } else {
+        s.len()
+    }
+}
+
+impl SseTap {
+    fn feed(&mut self, chunk: Bytes) -> Bytes {
+        self.buf.extend_from_slice(&chunk);
+        let mut out = Vec::new();
+        while let Some(end) = event_end(&self.buf) {
+            let event: Vec<u8> = self.buf.drain(..end).collect();
+            let rewritten = self.event(&event);
+            if self.rehydrate {
+                out.extend_from_slice(&rewritten);
+            }
+        }
+        if self.rehydrate {
+            Bytes::from(out)
+        } else {
+            chunk
+        }
+    }
+
+    /// Bytes left after the upstream ended without a final blank line.
+    fn finish(&mut self) -> Bytes {
+        let rest = std::mem::take(&mut self.buf);
+        if self.rehydrate && !rest.is_empty() {
+            Bytes::from(self.event(&rest))
+        } else {
+            Bytes::new()
+        }
+    }
+
+    fn event(&mut self, event: &[u8]) -> Vec<u8> {
+        let text = String::from_utf8_lossy(event);
+        let mut out = String::with_capacity(text.len());
+        for line in text.split_inclusive('\n') {
+            let body = line.trim_end_matches(['\r', '\n']);
+            let data = body.strip_prefix("data:").map(str::trim_start);
+            if let Some(mut v) = data.and_then(|d| serde_json::from_str::<Value>(d).ok()) {
+                if let Some(u) = usage_of(&v) {
+                    self.usage = Some(u);
+                }
+                if self.rehydrate {
+                    self.hold_back(&mut v);
+                    self.vault.rehydrate_json(&mut v);
+                    out.push_str("data: ");
+                    out.push_str(&v.to_string());
+                    out.push_str(&line[body.len()..]);
+                    continue;
+                }
+            }
+            if self.rehydrate {
+                out.push_str(&self.vault.rehydrate(line));
+            }
+        }
+        out.into_bytes()
+    }
+
+    /// Chat-completions deltas split placeholders across events; keep a
+    /// possible partial placeholder until the next delta completes it.
+    // shortcut: /v1/responses deltas are rehydrated per event only; a placeholder
+    // split across `response.output_text.delta` events reaches the client as-is.
+    fn hold_back(&mut self, v: &mut Value) {
+        let Some(choices) = v.get_mut("choices").and_then(Value::as_array_mut) else {
+            return;
+        };
+        for c in choices {
+            let idx = c["index"].as_u64().unwrap_or(0);
+            let finished = !c["finish_reason"].is_null();
+            let piece = c
+                .pointer("/delta/content")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let pending = self.pending.entry(idx).or_default();
+            if piece.is_none() && (!finished || pending.is_empty()) {
+                continue;
+            }
+            pending.push_str(piece.as_deref().unwrap_or(""));
+            let cut = if finished {
+                pending.len()
+            } else {
+                holdback_start(pending)
+            };
+            let emit: String = pending.drain(..cut).collect();
+            if let Some(delta) = c.get_mut("delta").and_then(Value::as_object_mut) {
+                delta.insert("content".into(), Value::String(emit));
+            } else {
+                c["delta"] = json!({ "content": emit });
+            }
+        }
+    }
+}
+
+fn sse_tap<S>(upstream: S, tap: SseTap) -> impl Stream<Item = Result<Bytes, std::io::Error>>
+where
+    S: Stream<Item = reqwest::Result<Bytes>> + Send + 'static,
+{
+    futures_util::stream::unfold(Some((Box::pin(upstream), tap)), |state| async move {
+        let (mut up, mut tap) = state?;
+        match up.next().await {
+            Some(Ok(chunk)) => {
+                let out = tap.feed(chunk);
+                Some((Ok(out), Some((up, tap))))
+            }
+            Some(Err(e)) => Some((Err(std::io::Error::other(e)), None)),
+            None => {
+                let rest = tap.finish();
+                (!rest.is_empty()).then_some((Ok(rest), None))
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn holdback() {
+        assert_eq!(holdback_start("hello"), 5);
+        assert_eq!(holdback_start("mail [[OXC_EM"), 5);
+        assert_eq!(holdback_start("mail [[OXC_EMAIL_1]] ok"), 23);
+        assert_eq!(holdback_start("mail ["), 5);
+    }
+
+    #[test]
+    fn usage_shapes() {
+        assert_eq!(
+            usage_of(&json!({"usage": {"prompt_tokens": 3, "completion_tokens": 4}})),
+            Some((3, 4))
+        );
+        assert_eq!(
+            usage_of(&json!({"response": {"usage": {"input_tokens": 5, "output_tokens": 6}}})),
+            Some((5, 6))
+        );
+        assert_eq!(usage_of(&json!({"usage": null})), None);
+    }
+}

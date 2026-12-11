@@ -1,0 +1,63 @@
+[package]
+name = "oxcage-e2e"
+description = "End-to-end tests for the oxcage workspace. Not published."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[[test]]
+name = "e2e_control_plane"
+path = "tests/e2e_control_plane.rs"
+
+[dev-dependencies]
+axum.workspace = true
+futures-util.workspace = true
+oxcage-core.workspace = true
+oxcage-gateway.workspace = true
+oxcage-sandbox.workspace = true
+reqwest.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+default-members = [".", "crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+authors = ["ncholis"]
+repository = "https://github.com/ncholis/oxcage"
+homepage = "https://github.com/ncholis/oxcage#readme"
+
+[workspace.dependencies]
+oxcage-core = { path = "crates/oxcage-core", version = "0.1.0" }
+oxcage-gateway = { path = "crates/oxcage-gateway", version = "0.1.0" }
+oxcage-sandbox = { path = "crates/oxcage-sandbox", version = "0.1.0" }
+anyhow = "1"
+axum = "0.8"
+bytes = "1"
+clap = { version = "4", features = ["derive", "env"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+libc = "0.2"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls", "http2"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "process", "signal", "time", "sync"] }
+toml = "0.9"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

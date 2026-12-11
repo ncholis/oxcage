@@ -1,0 +1,24 @@
+[package]
+name = "oxcage-gateway"
+description = "OpenAI-compatible LLM gateway with PII scrubbing, provider fallback, budgets and an MCP tool firewall."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords = ["llm", "gateway", "mcp", "proxy", "security"]
+categories = ["web-programming::http-server", "development-tools"]
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
+oxcage-core.workspace = true
+oxcage-sandbox.workspace = true
+reqwest.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true

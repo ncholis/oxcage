@@ -1,0 +1,399 @@
+//! `oxcage.toml` schema. Every section is optional; omitted keys take the
+//! defaults implemented here, which match `DEFAULT_CONFIG`.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+
+/// The documented template written by `oxcage init`.
+pub const DEFAULT_CONFIG: &str = include_str!("default_config.toml");
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    pub gateway: GatewayConfig,
+    pub audit: AuditConfig,
+    pub redaction: RedactionConfig,
+    pub providers: Vec<ProviderConfig>,
+    pub routing: RoutingConfig,
+    pub budget: BudgetConfig,
+    pub mcp: McpConfig,
+    pub sandbox: SandboxConfig,
+}
+
+impl Config {
+    pub fn load(path: &Path) -> Result<Self> {
+        let text =
+            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        Self::parse(&text).with_context(|| format!("parsing {}", path.display()))
+    }
+
+    pub fn parse(text: &str) -> Result<Self> {
+        let cfg: Config = toml::from_str(text)?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        let mut seen = std::collections::HashSet::new();
+        for p in &self.providers {
+            if !seen.insert(p.name.as_str()) {
+                bail!("duplicate provider name '{}'", p.name);
+            }
+            if p.kind == ProviderKind::OpenaiCompatible && p.base_url.is_none() {
+                bail!("provider '{}' (openai_compatible) needs base_url", p.name);
+            }
+        }
+        for name in &self.routing.fallback {
+            if !seen.contains(name.as_str()) {
+                bail!("routing.fallback names unknown provider '{name}'");
+            }
+        }
+        if !self
+            .sandbox
+            .profiles
+            .contains_key(&self.sandbox.default_profile)
+        {
+            bail!(
+                "sandbox.default_profile '{}' is not defined",
+                self.sandbox.default_profile
+            );
+        }
+        Ok(())
+    }
+
+    /// Named sandbox profile, or the default profile when `name` is `None`.
+    pub fn profile(&self, name: Option<&str>) -> Result<SandboxProfile> {
+        let name = name.unwrap_or(&self.sandbox.default_profile);
+        self.sandbox
+            .profiles
+            .get(name)
+            .cloned()
+            .with_context(|| format!("sandbox profile '{name}' is not defined"))
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct GatewayConfig {
+    pub listen: String,
+    /// When non-empty, every request must carry one of these keys as a bearer token.
+    pub clients: Vec<ClientKey>,
+    pub request_timeout_secs: u64,
+}
+
+impl Default for GatewayConfig {
+    fn default() -> Self {
+        Self {
+            listen: "127.0.0.1:8787".into(),
+            clients: Vec::new(),
+            request_timeout_secs: 300,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClientKey {
+    /// Environment variable holding the client's key. Keys never live in the config file.
+    pub key_env: String,
+    /// Budget bucket charged for this client's requests.
+    pub budget_key: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AuditConfig {
+    /// JSONL file path. Empty string disables the audit log.
+    pub path: String,
+}
+
+impl Default for AuditConfig {
+    fn default() -> Self {
+        Self {
+            path: "oxcage-audit.jsonl".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RedactionConfig {
+    pub enabled: bool,
+    pub rehydrate_responses: bool,
+    pub detectors: Vec<String>,
+    pub custom: Vec<CustomDetector>,
+}
+
+impl Default for RedactionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            rehydrate_responses: true,
+            detectors: crate::redactor::BUILTIN_DETECTORS
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            custom: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CustomDetector {
+    pub name: String,
+    pub pattern: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderKind {
+    Openai,
+    Anthropic,
+    Gemini,
+    Ollama,
+    OpenaiCompatible,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderConfig {
+    pub name: String,
+    pub kind: ProviderKind,
+    #[serde(default)]
+    pub base_url: Option<String>,
+    #[serde(default)]
+    pub api_key_env: Option<String>,
+    /// Model name patterns this provider serves (`*` wildcard). Empty means all.
+    #[serde(default)]
+    pub models: Vec<String>,
+    #[serde(default)]
+    pub input_usd_per_mtok: f64,
+    #[serde(default)]
+    pub output_usd_per_mtok: f64,
+}
+
+impl ProviderConfig {
+    /// OpenAI-compatible base URL. Anthropic, Gemini and Ollama all expose one.
+    pub fn base_url(&self) -> &str {
+        match (&self.base_url, self.kind) {
+            (Some(url), _) => url,
+            (None, ProviderKind::Openai) => "https://api.openai.com/v1",
+            (None, ProviderKind::Anthropic) => "https://api.anthropic.com/v1",
+            (None, ProviderKind::Gemini) => {
+                "https://generativelanguage.googleapis.com/v1beta/openai"
+            }
+            (None, ProviderKind::Ollama) => "http://127.0.0.1:11434/v1",
+            (None, ProviderKind::OpenaiCompatible) => "",
+        }
+    }
+
+    pub fn api_key(&self) -> Option<String> {
+        self.api_key_env
+            .as_deref()
+            .and_then(|k| std::env::var(k).ok())
+            .filter(|v| !v.is_empty())
+    }
+
+    pub fn serves(&self, model: &str) -> bool {
+        self.models.is_empty() || self.models.iter().any(|p| glob_match(p, model))
+    }
+
+    /// Only OpenAI and generic OpenAI-compatible servers implement `/v1/responses`.
+    pub fn supports_responses(&self) -> bool {
+        matches!(
+            self.kind,
+            ProviderKind::Openai | ProviderKind::OpenaiCompatible
+        )
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RoutingConfig {
+    /// Provider order. Empty means the order of `[[providers]]`.
+    pub fallback: Vec<String>,
+    /// Models to try, in order, after every provider failed the requested model.
+    pub model_fallbacks: BTreeMap<String, Vec<String>>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BudgetConfig {
+    /// Default limits per budget key. 0 means unlimited.
+    pub max_tokens: u64,
+    pub max_usd: f64,
+    pub keys: BTreeMap<String, BudgetLimit>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BudgetLimit {
+    pub max_tokens: u64,
+    pub max_usd: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PolicyAction {
+    Allow,
+    Deny,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct McpConfig {
+    /// Streamable-HTTP MCP endpoint receiving allowed calls. Empty: only sandbox tools are served.
+    pub upstream: String,
+    pub default_action: PolicyAction,
+    pub allow: Vec<String>,
+    pub deny: Vec<String>,
+    /// Tools executed by oxcage itself inside the sandbox (only under `oxcage up`).
+    pub sandbox_tools: Vec<String>,
+    pub sandbox_profile: Option<String>,
+}
+
+impl Default for McpConfig {
+    fn default() -> Self {
+        Self {
+            upstream: String::new(),
+            default_action: PolicyAction::Deny,
+            allow: Vec::new(),
+            deny: Vec::new(),
+            sandbox_tools: vec!["oxcage_exec".into()],
+            sandbox_profile: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SandboxConfig {
+    pub default_profile: String,
+    pub profiles: BTreeMap<String, SandboxProfile>,
+}
+
+impl Default for SandboxConfig {
+    fn default() -> Self {
+        Self {
+            default_profile: "default".into(),
+            profiles: BTreeMap::from([("default".into(), SandboxProfile::default())]),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Backend {
+    /// OS-native isolation, degrading to fewer layers when the host refuses one.
+    #[default]
+    Auto,
+    /// OS-native isolation; fail instead of degrading.
+    Native,
+    /// Run inside `docker`/`podman`.
+    Container,
+    /// Scrubbed env, ephemeral workdir, timeout. No OS isolation.
+    #[serde(rename = "none")]
+    Unconfined,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SandboxProfile {
+    /// Fixed working directory. Unset: a fresh temporary directory, deleted afterwards.
+    pub work_dir: Option<PathBuf>,
+    pub ro_mounts: Vec<PathBuf>,
+    /// Hosts reachable through the egress proxy. Empty: no network.
+    pub allow_net_hosts: Vec<String>,
+    pub env_allowlist: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    pub timeout_secs: u64,
+    pub max_memory_mb: u64,
+    pub max_processes: u32,
+    pub backend: Backend,
+    pub container_runtime: String,
+    pub container_image: String,
+    pub credentials: Vec<CredentialRule>,
+}
+
+impl Default for SandboxProfile {
+    fn default() -> Self {
+        Self {
+            work_dir: None,
+            ro_mounts: Vec::new(),
+            allow_net_hosts: Vec::new(),
+            env_allowlist: vec!["PATH".into(), "LANG".into(), "TERM".into()],
+            env: BTreeMap::new(),
+            timeout_secs: 60,
+            max_memory_mb: 2048,
+            max_processes: 64,
+            backend: Backend::Auto,
+            container_runtime: "docker".into(),
+            container_image: "docker.io/library/python:3.12-slim".into(),
+            credentials: Vec::new(),
+        }
+    }
+}
+
+/// A header the egress proxy adds to plain-HTTP requests for a loopback host.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CredentialRule {
+    pub host: String,
+    pub header: String,
+    pub value_env: String,
+}
+
+/// `*` matches any run of characters; everything else is literal.
+pub fn glob_match(pattern: &str, text: &str) -> bool {
+    let parts: Vec<&str> = pattern.split('*').collect();
+    let (first, last) = (parts[0], parts[parts.len() - 1]);
+    if parts.len() == 1 {
+        return pattern == text;
+    }
+    if text.len() < first.len() + last.len() || !text.starts_with(first) || !text.ends_with(last) {
+        return false;
+    }
+    let mut rest = &text[first.len()..text.len() - last.len()];
+    for mid in &parts[1..parts.len() - 1] {
+        match rest.find(mid) {
+            Some(i) => rest = &rest[i + mid.len()..],
+            None => return false,
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_template_parses_and_matches_defaults() {
+        let cfg = Config::parse(DEFAULT_CONFIG).unwrap();
+        assert_eq!(cfg.gateway.listen, GatewayConfig::default().listen);
+        assert_eq!(cfg.providers.len(), 4);
+        assert_eq!(cfg.mcp.default_action, PolicyAction::Deny);
+        assert!(cfg.profile(None).is_ok());
+    }
+
+    #[test]
+    fn glob() {
+        assert!(glob_match("gpt-*", "gpt-4o"));
+        assert!(glob_match("*", ""));
+        assert!(glob_match("*delete*", "repo_delete_branch"));
+        assert!(glob_match("*.example.com", "api.example.com"));
+        assert!(!glob_match("*.example.com", "example.com"));
+        assert!(!glob_match("a*a", "a"));
+        assert!(!glob_match("read_*", "write_file"));
+    }
+
+    #[test]
+    fn rejects_unknown_fallback_provider() {
+        let err = Config::parse("[routing]\nfallback = [\"nope\"]").unwrap_err();
+        assert!(err.to_string().contains("nope"));
+    }
+}

@@ -1,0 +1,35 @@
+[package]
+name = "oxcage-cli"
+description = "AI & MCP security gateway and cross-platform agent sandbox in one Rust binary."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "../../README.md"
+keywords = ["ai-agents", "mcp", "sandbox", "llm-gateway", "security"]
+categories = ["command-line-utilities", "development-tools", "web-programming::http-server"]
+
+[[bin]]
+name = "oxcage"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+oxcage-core.workspace = true
+oxcage-gateway.workspace = true
+oxcage-sandbox.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing-subscriber.workspace = true
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/oxcage-{ target }{ archive-suffix }"
+bin-dir = "{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-fmt = "zip"

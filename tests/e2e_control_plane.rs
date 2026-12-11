@@ -1,0 +1,408 @@
+//! End-to-end: the gateway against mock LLM and MCP servers on loopback, and
+//! the sandbox running real processes.
+
+use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::extract::State;
+use axum::http::{StatusCode, header};
+use axum::response::Response;
+use axum::routing::post;
+use axum::{Json, Router};
+use oxcage_core::config::{Config, DEFAULT_CONFIG, PolicyAction, ProviderConfig, ProviderKind};
+use oxcage_core::{AuditLogger, Redactor, Vault, audit::read_log};
+use oxcage_gateway::{AppState, router};
+use oxcage_sandbox::{SandboxSpec, StdioMode, run};
+use serde_json::{Value, json};
+
+async fn spawn(app: Router) -> SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    addr
+}
+
+fn provider(name: &str, addr: SocketAddr) -> ProviderConfig {
+    ProviderConfig {
+        name: name.into(),
+        kind: ProviderKind::OpenaiCompatible,
+        base_url: Some(format!("http://{addr}/v1")),
+        api_key_env: None,
+        models: vec!["gpt-*".into()],
+        input_usd_per_mtok: 1.0,
+        output_usd_per_mtok: 2.0,
+    }
+}
+
+fn config(dir: &Path) -> Config {
+    let mut cfg = Config::default();
+    cfg.audit.path = dir.join("audit.jsonl").to_string_lossy().into_owned();
+    cfg
+}
+
+fn records(dir: &Path, kind: &str) -> Vec<Value> {
+    read_log(&dir.join("audit.jsonl"))
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.kind == kind)
+        .map(|r| Value::Object(r.fields))
+        .collect()
+}
+
+#[test]
+fn example_config_is_the_builtin_default() {
+    let normalize = |s: &str| s.replace("\r\n", "\n");
+    assert_eq!(
+        normalize(include_str!("../oxcage.example.toml")),
+        normalize(DEFAULT_CONFIG)
+    );
+    Config::parse(DEFAULT_CONFIG).unwrap();
+}
+
+#[test]
+fn pii_redaction_and_rehydration_roundtrip() {
+    let redactor = Redactor::new(&Default::default()).unwrap();
+    let mut vault = Vault::default();
+    let text = "NIK 3201234501900001, kartu 4111-1111-1111-1111, email siti@contoh.id, \
+                key AKIAIOSFODNN7EXAMPLE";
+    let scrubbed = redactor.redact(text, &mut vault);
+    assert_eq!(
+        scrubbed,
+        "NIK [[OXC_NIK_1]], kartu [[OXC_CREDIT_CARD_1]], email [[OXC_EMAIL_1]], key [[OXC_AWS_KEY_1]]"
+    );
+    assert_eq!(vault.rehydrate(&scrubbed), text);
+}
+
+async fn echo_completion(
+    State(seen): State<Arc<Mutex<Vec<Value>>>>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    seen.lock().unwrap().push(body.clone());
+    let content = body["messages"][0]["content"].as_str().unwrap_or_default();
+    Json(json!({
+        "id": "chatcmpl-1", "object": "chat.completion", "model": body["model"],
+        "choices": [{"index": 0, "finish_reason": "stop",
+                     "message": {"role": "assistant", "content": format!("echo: {content}")}}],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 20, "total_tokens": 30}
+    }))
+}
+
+#[tokio::test]
+async fn llm_fallback_scrubs_pii_rehydrates_and_enforces_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let rate_limited = Arc::new(AtomicUsize::new(0));
+    let primary = spawn(
+        Router::new()
+            .route(
+                "/v1/chat/completions",
+                post(|State(n): State<Arc<AtomicUsize>>| async move {
+                    n.fetch_add(1, Ordering::SeqCst);
+                    (StatusCode::TOO_MANY_REQUESTS, "rate limited")
+                }),
+            )
+            .with_state(rate_limited.clone()),
+    )
+    .await;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let secondary = spawn(
+        Router::new()
+            .route("/v1/chat/completions", post(echo_completion))
+            .with_state(seen.clone()),
+    )
+    .await;
+
+    let mut cfg = config(dir.path());
+    cfg.providers = vec![
+        provider("primary", primary),
+        provider("secondary", secondary),
+    ];
+    cfg.routing.fallback = vec!["primary".into(), "secondary".into()];
+    cfg.budget.max_tokens = 30;
+    let state = AppState::new(cfg, false).unwrap();
+    let gw = spawn(router(state.clone())).await;
+
+    let client = reqwest::Client::new();
+    let request = json!({
+        "model": "gpt-test",
+        "messages": [{"role": "user", "content": "Kirim ke budi@example.com, kartu 4111 1111 1111 1111"}]
+    });
+    let resp = client
+        .post(format!("http://{gw}/v1/chat/completions"))
+        .header("x-oxcage-budget-key", "team-a")
+        .json(&request)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["x-oxcage-provider"], "secondary");
+    let body: Value = resp.json().await.unwrap();
+
+    // The provider never saw the raw values ...
+    let upstream = seen.lock().unwrap()[0].to_string();
+    assert!(!upstream.contains("budi@example.com"), "{upstream}");
+    assert!(!upstream.contains("4111 1111"), "{upstream}");
+    assert!(upstream.contains("[[OXC_EMAIL_1]]") && upstream.contains("[[OXC_CREDIT_CARD_1]]"));
+    // ... and the client gets them back.
+    assert_eq!(
+        body["choices"][0]["message"]["content"],
+        "echo: Kirim ke budi@example.com, kartu 4111 1111 1111 1111"
+    );
+    assert_eq!(rate_limited.load(Ordering::SeqCst), 1);
+
+    let usage = state.budget.usage("team-a");
+    assert_eq!((usage.tokens, usage.requests), (30, 1));
+    let blocked = client
+        .post(format!("http://{gw}/v1/chat/completions"))
+        .header("x-oxcage-budget-key", "team-a")
+        .json(&request)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(blocked.status(), 429);
+    let err: Value = blocked.json().await.unwrap();
+    assert_eq!(err["error"]["type"], "budget_exceeded");
+
+    let llm = records(dir.path(), "llm_request");
+    assert_eq!(llm[0]["fallback_from"], json!(["primary"]));
+    assert_eq!(llm[0]["redactions"], json!({"credit_card": 1, "email": 1}));
+    assert!(!llm[0].to_string().contains("budi@"));
+    assert_eq!(records(dir.path(), "budget_denied").len(), 1);
+}
+
+#[tokio::test]
+async fn sse_stream_rehydrates_placeholders_split_across_chunks() {
+    let dir = tempfile::tempdir().unwrap();
+    let events = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Contact [[OXC_EM\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"AIL_1]] now\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":7}}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let mock = spawn(Router::new().route(
+        "/v1/chat/completions",
+        post(move || async move {
+            // Re-chunk at awkward offsets, including mid-event.
+            let bytes = events.as_bytes();
+            let chunks: Vec<Result<Vec<u8>, std::io::Error>> =
+                bytes.chunks(37).map(|c| Ok(c.to_vec())).collect();
+            Response::builder()
+                .header(header::CONTENT_TYPE, "text/event-stream")
+                .body(Body::from_stream(futures_util::stream::iter(chunks)))
+                .unwrap()
+        }),
+    ))
+    .await;
+    let mut cfg = config(dir.path());
+    cfg.providers = vec![provider("mock", mock)];
+    let state = AppState::new(cfg, false).unwrap();
+    let gw = spawn(router(state.clone())).await;
+
+    let text = reqwest::Client::new()
+        .post(format!("http://{gw}/v1/chat/completions"))
+        .json(&json!({"model": "gpt-test", "stream": true,
+                      "messages": [{"role": "user", "content": "my mail is budi@example.com"}]}))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let content: String = text
+        .lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .filter_map(|d| serde_json::from_str::<Value>(d).ok())
+        .filter_map(|v| {
+            v["choices"][0]["delta"]["content"]
+                .as_str()
+                .map(str::to_owned)
+        })
+        .collect();
+    assert_eq!(content, "Contact budi@example.com now");
+    assert!(text.trim_end().ends_with("data: [DONE]"), "{text}");
+
+    // Usage is recorded when the stream is dropped, just after the last byte.
+    for _ in 0..50 {
+        if state.budget.usage("default").tokens == 12 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!(
+        "stream usage not recorded: {:?}",
+        state.budget.usage("default")
+    );
+}
+
+async fn mock_mcp(State(calls): State<Arc<AtomicUsize>>, Json(msg): Json<Value>) -> Json<Value> {
+    calls.fetch_add(1, Ordering::SeqCst);
+    let result = match msg["method"].as_str() {
+        Some("tools/list") => {
+            json!({"tools": [{"name": "read_file"}, {"name": "shell_exec"}, {"name": "delete_repo"}]})
+        }
+        _ => json!({"content": [{"type": "text", "text": "upstream ok"}]}),
+    };
+    Json(json!({"jsonrpc": "2.0", "id": msg["id"], "result": result}))
+}
+
+async fn mcp(gw: SocketAddr, method: &str, params: Value) -> Value {
+    reqwest::Client::new()
+        .post(format!("http://{gw}/mcp"))
+        .json(&json!({"jsonrpc": "2.0", "id": 7, "method": method, "params": params}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn mcp_firewall_blocks_denied_tools_and_filters_discovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let upstream = spawn(
+        Router::new()
+            .route("/mcp", post(mock_mcp))
+            .with_state(calls.clone()),
+    )
+    .await;
+    let mut cfg = config(dir.path());
+    cfg.mcp.upstream = format!("http://{upstream}/mcp");
+    cfg.mcp.default_action = PolicyAction::Deny;
+    cfg.mcp.allow = vec!["read_*".into()];
+    cfg.mcp.deny = vec!["*shell*".into(), "*delete*".into()];
+    let gw = spawn(router(AppState::new(cfg, false).unwrap())).await;
+
+    let denied = mcp(
+        gw,
+        "tools/call",
+        json!({"name": "shell_exec", "arguments": {"cmd": "rm -rf /"}}),
+    )
+    .await;
+    assert_eq!(denied["error"]["code"], -32001, "{denied}");
+    assert_eq!(denied["id"], 7);
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "denied call must not reach upstream"
+    );
+
+    let unlisted = mcp(gw, "tools/call", json!({"name": "write_file"})).await;
+    assert_eq!(unlisted["error"]["code"], -32001, "{unlisted}");
+
+    let allowed = mcp(
+        gw,
+        "tools/call",
+        json!({"name": "read_file", "arguments": {"path": "a"}}),
+    )
+    .await;
+    assert_eq!(allowed["result"]["content"][0]["text"], "upstream ok");
+
+    let listed = mcp(gw, "tools/list", json!({})).await;
+    assert_eq!(listed["result"]["tools"], json!([{"name": "read_file"}]));
+
+    let audit = records(dir.path(), "mcp_tool_call");
+    let decisions: Vec<(&str, &str)> = audit
+        .iter()
+        .map(|r| (r["tool"].as_str().unwrap(), r["decision"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        decisions,
+        [
+            ("shell_exec", "deny"),
+            ("write_file", "deny"),
+            ("read_file", "allow")
+        ]
+    );
+}
+
+#[tokio::test]
+async fn mcp_sandbox_tool_runs_locally_under_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let gw = spawn(router(AppState::new(config(dir.path()), true).unwrap())).await;
+
+    let init = mcp(gw, "initialize", json!({})).await;
+    assert_eq!(init["result"]["serverInfo"]["name"], "oxcage");
+    let listed = mcp(gw, "tools/list", json!({})).await;
+    assert_eq!(listed["result"]["tools"][0]["name"], "oxcage_exec");
+
+    let command = if cfg!(windows) {
+        json!(["cmd", "/C", "echo inside-the-cage"])
+    } else {
+        json!(["sh", "-c", "echo inside-the-cage"])
+    };
+    let out = mcp(
+        gw,
+        "tools/call",
+        json!({"name": "oxcage_exec", "arguments": {"command": command}}),
+    )
+    .await;
+    assert_eq!(out["result"]["isError"], false, "{out}");
+    assert!(
+        out["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("inside-the-cage")
+    );
+    assert_eq!(records(dir.path(), "sandbox_run").len(), 1);
+
+    // The same tool is refused by a plain gateway.
+    let plain = spawn(router(AppState::new(config(dir.path()), false).unwrap())).await;
+    let refused = mcp(
+        plain,
+        "tools/call",
+        json!({"name": "oxcage_exec", "arguments": {"command": command}}),
+    )
+    .await;
+    assert_eq!(refused["error"]["code"], -32001, "{refused}");
+}
+
+#[tokio::test]
+async fn sandbox_scrubs_environment() {
+    let argv: Vec<String> = if cfg!(windows) {
+        vec!["cmd".into(), "/C".into(), "set".into()]
+    } else {
+        vec!["env".into()]
+    };
+    let out = run(
+        &SandboxSpec::default(),
+        &argv,
+        StdioMode::Capture,
+        &AuditLogger::disabled(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(out.exit_code, Some(0), "{out:?}");
+    assert!(out.stdout.contains("OXCAGE_SANDBOX=1"), "{}", out.stdout);
+    // cargo sets this for the test process; it must not leak into the sandbox.
+    assert!(std::env::var("CARGO_MANIFEST_DIR").is_ok());
+    assert!(!out.stdout.contains("CARGO_MANIFEST_DIR"), "{}", out.stdout);
+}
+
+#[tokio::test]
+async fn sandbox_kills_command_at_timeout() {
+    let spec = SandboxSpec {
+        timeout_secs: 1,
+        ..Default::default()
+    };
+    let argv: Vec<String> = if cfg!(windows) {
+        vec![
+            "cmd".into(),
+            "/C".into(),
+            "ping -n 10 127.0.0.1 >NUL".into(),
+        ]
+    } else {
+        vec!["sleep".into(), "10".into()]
+    };
+    let out = run(&spec, &argv, StdioMode::Capture, &AuditLogger::disabled())
+        .await
+        .unwrap();
+    assert!(out.timed_out, "{out:?}");
+    assert_eq!(out.exit_code, None);
+    assert!(out.duration_ms < 5_000, "{out:?}");
+}
