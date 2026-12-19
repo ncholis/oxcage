@@ -5,6 +5,7 @@
 [![CI](https://img.shields.io/github/actions/workflow/status/ncholis/oxcage/ci.yml?branch=main&style=flat&label=CI)](https://github.com/ncholis/oxcage/actions/workflows/ci.yml)
 [![crates.io](https://img.shields.io/crates/v/oxcage-cli?style=flat&color=D97706)](https://crates.io/crates/oxcage-cli)
 [![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20macOS%20%7C%20Windows-1A202C?style=flat)](#isolation-per-platform)
+[![Listed on Rustyard](https://rustyard.store/badge.svg)](https://rustyard.store/apps/oxcage/)
 
 oxcage is one native binary that sits between AI agents and everything they touch: an OpenAI-compatible gateway that scrubs PII and secrets before any provider sees them, falls back across providers, enforces token and dollar budgets and filters MCP tool calls through an allow/deny policy. Code the agent wants to run goes to a process sandbox with an ephemeral directory, a scrubbed environment and an egress allowlist, using the isolation each OS offers without root, Docker or a VM.
 
