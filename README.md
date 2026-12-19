@@ -1,10 +1,10 @@
 ![oxcage](assets/banner.svg)
 
-[![Rust 2024](https://img.shields.io/badge/Rust-2024-F74C00?style=flat-square&logo=rust&logoColor=white)](https://doc.rust-lang.org/edition-guide/rust-2024/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-1A202C?style=flat-square)](LICENSE)
-[![CI](https://img.shields.io/github/actions/workflow/status/ncholis/oxcage/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/ncholis/oxcage/actions/workflows/ci.yml)
-[![crates.io](https://img.shields.io/crates/v/oxcage-cli?style=flat-square&color=D97706)](https://crates.io/crates/oxcage-cli)
-[![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20macOS%20%7C%20Windows-1A202C?style=flat-square)](#isolation-per-platform)
+[![Rust 2024](https://img.shields.io/badge/Rust-2024-F74C00?style=flat&logo=rust&logoColor=white)](https://doc.rust-lang.org/edition-guide/rust-2024/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-1A202C?style=flat)](LICENSE)
+[![CI](https://img.shields.io/github/actions/workflow/status/ncholis/oxcage/ci.yml?branch=main&style=flat&label=CI)](https://github.com/ncholis/oxcage/actions/workflows/ci.yml)
+[![crates.io](https://img.shields.io/crates/v/oxcage-cli?style=flat&color=D97706)](https://crates.io/crates/oxcage-cli)
+[![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20macOS%20%7C%20Windows-1A202C?style=flat)](#isolation-per-platform)
 
 oxcage is one native binary that sits between AI agents and everything they touch: an OpenAI-compatible gateway that scrubs PII and secrets before any provider sees them, falls back across providers, enforces token and dollar budgets and filters MCP tool calls through an allow/deny policy. Code the agent wants to run goes to a process sandbox with an ephemeral directory, a scrubbed environment and an egress allowlist, using the isolation each OS offers without root, Docker or a VM.
 
@@ -276,3 +276,13 @@ See [SECURITY.md](SECURITY.md) for what oxcage enforces on each platform, its kn
 ## License
 
 MIT © 2026 ncholis
+
+## Community
+
+[Contribute](CONTRIBUTING.md) · [Code of conduct](CODE_OF_CONDUCT.md) · [Security](SECURITY.md) · [Changes](CHANGELOG.md)
+
+[Support](SUPPORT.md) · [Ko-fi](https://ko-fi.com/ncholis) · [Saweria](https://saweria.co/ncholis)
+
+## Trademarks and forks
+
+[Branding and independent builds](TRADEMARK.md)
