@@ -13,7 +13,7 @@ jobs:
       matrix:
         target: [redactor, glob_and_scan]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@nightly
       - run: cargo install cargo-fuzz --locked
       - name: fuzz ${{ matrix.target }}
