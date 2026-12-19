@@ -81,7 +81,7 @@ jobs:
           for f in dist/*.tar.gz dist/*.zip; do
             cosign sign-blob --yes --bundle "${f}.sigstore.json" "$f"
           done
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
           files: dist/*
           generate_release_notes: true
