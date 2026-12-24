@@ -64,7 +64,7 @@ Unit and end-to-end tests run in CI on Linux, macOS and Windows. `fuzz/` holds c
 ## Reporting a vulnerability
 
 Please report privately through GitHub Security Advisories on
-<https://github.com/ncholis/oxcage/security/advisories/new> rather than a public
+<https://github.com/oxcorp-id/oxcage/security/advisories/new> rather than a public
 issue. Include the version, platform, the config involved and the steps to
 reproduce. A sandbox escape, a way to bypass redaction or the MCP policy with a
 config that should have blocked it, or an audit-chain bypass is in scope.

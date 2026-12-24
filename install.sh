@@ -1,14 +1,14 @@
 #!/bin/sh
 # oxcage installer for Linux and macOS (x86_64, aarch64).
 #
-#   curl -fsSL https://raw.githubusercontent.com/ncholis/oxcage/main/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/oxcorp-id/oxcage/main/install.sh | sh
 #
 # Environment:
 #   OXCAGE_VERSION      release tag to install (default: latest), e.g. v0.1.0
 #   OXCAGE_INSTALL_DIR  target directory (default: $HOME/.local/bin)
 set -eu
 
-REPO="ncholis/oxcage"
+REPO="oxcorp-id/oxcage"
 INSTALL_DIR="${OXCAGE_INSTALL_DIR:-$HOME/.local/bin}"
 VERSION="${OXCAGE_VERSION:-latest}"
 
