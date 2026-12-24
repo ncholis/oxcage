@@ -2,7 +2,7 @@
 
 [![Rust 2024](https://img.shields.io/badge/Rust-2024-F74C00?style=flat&logo=rust&logoColor=white)](https://doc.rust-lang.org/edition-guide/rust-2024/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-1A202C?style=flat)](LICENSE)
-[![CI](https://img.shields.io/github/actions/workflow/status/ncholis/oxcage/ci.yml?branch=main&style=flat&label=CI)](https://github.com/ncholis/oxcage/actions/workflows/ci.yml)
+[![CI](https://img.shields.io/github/actions/workflow/status/oxcorp-id/oxcage/ci.yml?branch=main&style=flat&label=CI)](https://github.com/oxcorp-id/oxcage/actions/workflows/ci.yml)
 [![crates.io](https://img.shields.io/crates/v/oxcage-cli?style=flat&color=D97706)](https://crates.io/crates/oxcage-cli)
 [![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20macOS%20%7C%20Windows-1A202C?style=flat)](#isolation-per-platform)
 
@@ -40,13 +40,13 @@ Do not use it as a multi-tenant platform, or where you need VM-grade isolation o
 Linux and macOS (x86_64, aarch64), checksum-verified:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/ncholis/oxcage/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/oxcorp-id/oxcage/main/install.sh | sh
 ```
 
 Windows (installs to `%USERPROFILE%\.local\bin` and adds it to the user `PATH`):
 
 ```powershell
-irm https://raw.githubusercontent.com/ncholis/oxcage/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/oxcorp-id/oxcage/main/install.ps1 | iex
 ```
 
 Prebuilt binary through cargo:
@@ -66,19 +66,21 @@ cargo install oxcage-cli --locked
 Each release archive has a `.sha256` file and a GitHub build-provenance attestation. Check where it came from with the GitHub CLI:
 
 ```sh
-gh attestation verify oxcage-x86_64-unknown-linux-gnu.tar.gz --repo ncholis/oxcage
+gh attestation verify oxcage-x86_64-unknown-linux-gnu.tar.gz --repo oxcorp-id/oxcage
 ```
+
+Releases up to v0.2.1 were published before the repository moved to `oxcorp-id`. Verify those with `--owner ncholis` instead of `--repo`.
 
 Archives are also signed keyless with cosign; the bundle is `<archive>.sigstore.json`:
 
 ```sh
 cosign verify-blob --bundle oxcage-x86_64-unknown-linux-gnu.tar.gz.sigstore.json \
-  --certificate-identity-regexp "^https://github.com/ncholis/oxcage/" \
+  --certificate-identity-regexp "^https://github.com/(ncholis|oxcorp-id)/oxcage/" \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
   oxcage-x86_64-unknown-linux-gnu.tar.gz
 ```
 
-Archives and `.sha256` files for every target are on [GitHub Releases](https://github.com/ncholis/oxcage/releases). Pin a version with `OXCAGE_VERSION=v0.2.1` for either installer.
+Archives and `.sha256` files for every target are on [GitHub Releases](https://github.com/oxcorp-id/oxcage/releases). Pin a version with `OXCAGE_VERSION=v0.2.1` for either installer.
 
 ## Quickstart
 

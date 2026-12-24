@@ -1,6 +1,6 @@
 # oxcage installer for Windows (x86_64).
 #
-#   irm https://raw.githubusercontent.com/ncholis/oxcage/main/install.ps1 | iex
+#   irm https://raw.githubusercontent.com/oxcorp-id/oxcage/main/install.ps1 | iex
 #
 # Environment:
 #   OXCAGE_VERSION      release tag to install (default: latest), e.g. v0.1.0
@@ -9,7 +9,7 @@
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
-$Repo = 'ncholis/oxcage'
+$Repo = 'oxcorp-id/oxcage'
 $Version = if ($env:OXCAGE_VERSION) { $env:OXCAGE_VERSION } else { 'latest' }
 $InstallDir = if ($env:OXCAGE_INSTALL_DIR) { $env:OXCAGE_INSTALL_DIR } else { Join-Path $env:USERPROFILE '.local\bin' }
 
