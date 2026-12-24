@@ -42,8 +42,8 @@ actually applied.
 - **The audit hash chain detects edits and removals in the middle of a log.** It
   does not detect truncation at the tail or replacement of the whole file; ship the
   log somewhere the agent host cannot write if that matters.
-- **Windows sandbox is weaker when hosts are allowed.** Without allowed hosts the command runs in an AppContainer (no network, limited files). With `allow_net_hosts` it falls back to a Job Object: no filesystem or network isolation, so a hostile program can read what the user can read and connect anywhere. An AppContainer profile is created and removed per run; a crash can leave a stale one in the user registry. Use
-  `backend = "container"` or Linux for untrusted code.
+- **Windows sandbox is weaker when hosts are allowed.** Without allowed hosts the command runs in an AppContainer (no network, limited files). With `allow_net_hosts` it falls back to a Job Object: no filesystem or network isolation, so a hostile program can read what the user can read and connect anywhere. An AppContainer profile is created and removed per run; a crash can leave a stale one in the user registry. Use Linux for untrusted code that needs the network, or `backend = "container"` when it needs none.
+- **The container backend filters egress only on a Linux Docker engine.** With `allow_net_hosts` the container joins an internal network and reaches the host's address on it, where the egress proxy listens. It can also reach other host services that listen on all interfaces. Where the proxy cannot listen on that network (Docker Desktop, Podman) the run is refused. Keep Docker current: engines without the fix for CVE-2024-29018 can forward DNS queries from internal networks.
 - **Linux requires unprivileged user namespaces.** If the host forbids them (for
   example AppArmor on recent Ubuntu), `auto` and `native` refuse to run rather than
   run unisolated. There is no `/proc` inside the sandbox. The seccomp filter is a

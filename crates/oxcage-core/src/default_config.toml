@@ -191,6 +191,7 @@ timeout_secs = 60
 max_memory_mb = 2048
 max_processes = 64
 # auto | native | container | none
+# container with allow_net_hosts needs a Docker engine running directly on Linux.
 backend = "auto"
 container_runtime = "docker"
 container_image = "docker.io/library/python:3.12-slim"

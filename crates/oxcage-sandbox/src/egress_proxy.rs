@@ -1,4 +1,4 @@
-//! Loopback HTTP proxy that is the sandbox's only way out. It accepts
+//! HTTP proxy on loopback, or on a container network's gateway address, that is the sandbox's only way out. It accepts
 //! `CONNECT host:port` tunnels and absolute-form `http://` requests for
 //! allowlisted hosts, refuses the rest with 403, and audits every decision.
 //!
@@ -6,7 +6,7 @@
 //! gateway), configured headers are added here, so the secret stays in the
 //! oxcage process. Headers are never injected into remote or TLS traffic.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
 use oxcage_core::AuditLogger;
@@ -32,16 +32,40 @@ struct Rules {
     audit: AuditLogger,
 }
 
+/// The host's IPv4 address on a network, and that network's prefix length.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Subnet {
+    pub host: Ipv4Addr,
+    pub prefix: u8,
+}
+
+impl Subnet {
+    pub const LOOPBACK: Self = Self {
+        host: Ipv4Addr::LOCALHOST,
+        prefix: 8,
+    };
+
+    /// Peers outside the network, such as other containers, must not use the proxy.
+    fn contains(&self, ip: IpAddr) -> bool {
+        let IpAddr::V4(ip) = ip else { return false };
+        let mask = u32::MAX
+            .checked_shl(32 - u32::from(self.prefix.min(32)))
+            .unwrap_or(0);
+        u32::from(ip) & mask == u32::from(self.host) & mask
+    }
+}
+
 pub struct EgressProxy {
     addr: SocketAddr,
     task: JoinHandle<()>,
 }
 
 impl EgressProxy {
-    pub async fn start(
+    pub(crate) async fn start(
         allow: Vec<String>,
         credentials: &[CredentialRule],
         audit: AuditLogger,
+        net: Subnet,
     ) -> std::io::Result<Self> {
         let creds = credentials
             .iter()
@@ -51,20 +75,23 @@ impl EgressProxy {
                 Some((c.host.to_ascii_lowercase(), c.header.clone(), value))
             })
             .collect();
-        Self::start_resolved(Rules {
+        let rules = Rules {
             allow,
             creds,
             audit,
-        })
-        .await
+        };
+        Self::start_resolved(rules, net).await
     }
 
-    async fn start_resolved(rules: Rules) -> std::io::Result<Self> {
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
+    async fn start_resolved(rules: Rules, net: Subnet) -> std::io::Result<Self> {
+        let listener = TcpListener::bind((net.host, 0)).await?;
         let addr = listener.local_addr()?;
         let rules = Arc::new(rules);
         let task = tokio::spawn(async move {
-            while let Ok((sock, _)) = listener.accept().await {
+            while let Ok((sock, peer)) = listener.accept().await {
+                if !net.contains(peer.ip()) {
+                    continue;
+                }
                 let rules = rules.clone();
                 tokio::spawn(async move {
                     let _ = handle(sock, &rules).await;
@@ -199,6 +226,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn subnet_membership() {
+        let net = Subnet {
+            host: Ipv4Addr::new(172, 18, 0, 1),
+            prefix: 16,
+        };
+        assert!(net.contains("172.18.0.2".parse().unwrap()));
+        assert!(!net.contains("172.17.0.2".parse().unwrap()));
+        assert!(!net.contains("::1".parse().unwrap()));
+        assert!(Subnet { prefix: 0, ..net }.contains("8.8.8.8".parse().unwrap()));
+    }
+
+    #[test]
     fn authority_parsing() {
         let hp = |h: &str, p| Some((h.to_string(), p));
         assert_eq!(
@@ -236,7 +275,7 @@ mod tests {
                 s.write_all(resp.as_bytes()).await.unwrap();
             }
         });
-        let proxy = EgressProxy::start_resolved(Rules {
+        let rules = Rules {
             allow: vec!["127.0.0.1".into()],
             creds: vec![(
                 "127.0.0.1".into(),
@@ -244,9 +283,10 @@ mod tests {
                 "Bearer gateway-key".into(),
             )],
             audit: AuditLogger::disabled(),
-        })
-        .await
-        .unwrap();
+        };
+        let proxy = EgressProxy::start_resolved(rules, Subnet::LOOPBACK)
+            .await
+            .unwrap();
 
         // The proxy replaces the client's header with the configured credential.
         let ok = roundtrip(

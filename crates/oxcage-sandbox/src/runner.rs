@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::io::IsTerminal;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -20,7 +20,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, Command};
 use tokio::task::JoinHandle;
 
-use crate::egress_proxy::EgressProxy;
+use crate::egress_proxy::{EgressProxy, Subnet};
 use crate::policy::{Backend, SandboxSpec, scrubbed_env};
 
 /// Fixed address of the egress-proxy bridge inside the Linux sandbox's private netns.
@@ -76,6 +76,16 @@ pub async fn run(
     let work_dir = work_dir.canonicalize()?;
     std::fs::create_dir_all(work_dir.join(".tmp"))?;
 
+    let container_name = format!(
+        "oxcage-{}-{}",
+        std::process::id(),
+        oxcage_core::audit::now_ms()
+    );
+    let network = if spec.backend == Backend::Container && !spec.allow_net_hosts.is_empty() {
+        Some(ContainerNetwork::create(&spec.container_runtime, &container_name).await?)
+    } else {
+        None
+    };
     let proxy = if spec.allow_net_hosts.is_empty() {
         None
     } else {
@@ -84,8 +94,15 @@ pub async fn run(
                 spec.allow_net_hosts.clone(),
                 &spec.credentials,
                 audit.clone(),
+                network.as_ref().map_or(Subnet::LOOPBACK, |n| n.subnet),
             )
-            .await?,
+            .await
+            .context(if network.is_some() {
+                "cannot enforce allow_net_hosts: the egress proxy cannot listen on the container \
+                 network, which needs a Docker engine running directly on this Linux host"
+            } else {
+                "starting the egress proxy"
+            })?,
         )
     };
     let proxy_addr = proxy.as_ref().map(EgressProxy::addr);
@@ -168,14 +185,22 @@ pub async fn run(
 
     let (mut child, killer) = match spec.backend {
         Backend::Container => {
-            let (mut cmd, name) = container_command(spec, argv, &work_dir, &env, &mut isolation);
+            let mut cmd = container_command(
+                spec,
+                argv,
+                &work_dir,
+                &env,
+                &container_name,
+                network.is_some(),
+                &mut isolation,
+            );
             configure(&mut cmd, None, &work_dir, mode);
             let child = cmd
                 .spawn()
                 .with_context(|| format!("starting {}", spec.container_runtime))?;
             (
                 child,
-                Killer::Container(spec.container_runtime.clone(), name),
+                Killer::Container(spec.container_runtime.clone(), container_name),
             )
         }
         Backend::Unconfined => {
@@ -226,6 +251,7 @@ pub async fn run(
     let stdout = collect(stdout).await;
     let stderr = collect(stderr).await;
     drop(proxy);
+    drop(network);
 
     Ok(record(
         audit,
@@ -363,32 +389,92 @@ impl Killer {
     }
 }
 
+/// Internal container network: no route out except to the host's own address on it, where
+/// the egress proxy listens. Removed on drop, with any container still attached.
+struct ContainerNetwork {
+    runtime: String,
+    name: String,
+    subnet: Subnet,
+}
+
+impl ContainerNetwork {
+    async fn create(runtime: &str, name: &str) -> Result<Self> {
+        let call = async |args: &[&str]| -> Result<String> {
+            let out = Command::new(runtime)
+                .args(args)
+                .stdin(Stdio::null())
+                .output()
+                .await
+                .with_context(|| format!("starting {runtime}"))?;
+            if !out.status.success() {
+                let err = String::from_utf8_lossy(&out.stderr);
+                bail!("{runtime} {}: {}", args.join(" "), err.trim());
+            }
+            Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        };
+        call(&["network", "create", "--internal", name]).await?;
+        // Owns the network from here on, so an error below still removes it.
+        let mut net = Self {
+            runtime: runtime.into(),
+            name: name.into(),
+            subnet: Subnet::LOOPBACK,
+        };
+        let format = "{{range .IPAM.Config}}{{.Gateway}} {{.Subnet}}{{println}}{{end}}";
+        let text = call(&["network", "inspect", "-f", format, name]).await?;
+        net.subnet = text
+            .lines()
+            .find_map(|l| {
+                let (gateway, subnet) = l.trim().split_once(' ')?;
+                Some(Subnet {
+                    host: gateway.parse::<Ipv4Addr>().ok()?,
+                    prefix: subnet.rsplit_once('/')?.1.parse().ok()?,
+                })
+            })
+            .with_context(|| format!("{runtime} reported no IPv4 gateway for its network"))?;
+        Ok(net)
+    }
+}
+
+impl Drop for ContainerNetwork {
+    fn drop(&mut self) {
+        let call = |args: &[&str]| {
+            std::process::Command::new(&self.runtime)
+                .args(args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        };
+        call(&["rm", "-f", &self.name]);
+        // A container that is still being removed keeps the network busy for a moment.
+        for _ in 0..10 {
+            if call(&["network", "rm", &self.name]) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        eprintln!("oxcage: could not remove container network {}", self.name);
+    }
+}
+
 fn container_command(
     spec: &SandboxSpec,
     argv: &[String],
     work_dir: &Path,
     env: &BTreeMap<String, String>,
+    name: &str,
+    networked: bool,
     isolation: &mut Vec<String>,
-) -> (Command, String) {
-    let name = format!(
-        "oxcage-{}-{}",
-        std::process::id(),
-        oxcage_core::audit::now_ms()
-    );
+) -> Command {
     let mut cmd = Command::new(&spec.container_runtime);
-    cmd.args(["run", "--rm", "-i", "--init", "--name", &name])
+    cmd.args(["run", "--rm", "-i", "--init", "--name", name])
         .args(["--read-only", "--tmpfs", "/tmp", "--cap-drop", "ALL"])
         .args(["--security-opt", "no-new-privileges", "-w", "/work"])
         .arg("-v")
         .arg(format!("{}:/work", work_dir.display()));
-    // shortcut: containers with allowed hosts get the default bridge network
-    // without the egress allowlist; route them through a filtering proxy if needed.
-    let network = if spec.allow_net_hosts.is_empty() {
-        "none"
-    } else {
-        "bridge"
-    };
-    cmd.args(["--network", network]);
+    // The internal network has the container's name.
+    cmd.args(["--network", if networked { name } else { "none" }]);
     if spec.max_memory_mb > 0 {
         cmd.arg(format!("--memory={}m", spec.max_memory_mb));
     }
@@ -406,7 +492,9 @@ fn container_command(
     }
     let host_specific = ["PATH", "HOME", "TMPDIR", "TMP", "TEMP", "USERPROFILE"];
     for (k, v) in env {
-        if !host_specific.contains(&k.as_str()) && !k.to_ascii_lowercase().ends_with("proxy") {
+        if !host_specific.contains(&k.as_str())
+            && (networked || !k.to_ascii_lowercase().ends_with("proxy"))
+        {
             cmd.arg("-e").arg(format!("{k}={v}"));
         }
     }
@@ -414,11 +502,16 @@ fn container_command(
     cmd.arg(&spec.container_image).args(argv);
     isolation.extend([
         format!("container:{}", spec.container_runtime),
-        format!("container:network={network}"),
+        if networked {
+            "container:network=internal(proxy-only)"
+        } else {
+            "container:network=none"
+        }
+        .into(),
         "container:read-only-rootfs".into(),
         "container:cap-drop-all".into(),
     ]);
-    (cmd, name)
+    cmd
 }
 
 /// Seatbelt profile: reads allowed except credential directories, writes only
@@ -1582,5 +1675,118 @@ mod appcontainer_lifecycle_tests {
         assert!(out.timed_out, "{out:?}");
         assert_eq!(out.exit_code, None);
         assert!(out.duration_ms < 8_000, "{out:?}");
+    }
+}
+
+#[cfg(all(test, windows))]
+mod container_tests {
+    use super::*;
+
+    /// Runs a container backend whose runtime is a script that logs its arguments and
+    /// reports `gateway` as the address of the network it "created".
+    async fn go(gateway: &str) -> (Result<RunOutput>, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = dir.path().join("fake-docker.cmd");
+        std::fs::write(dir.path().join("net.txt"), gateway).unwrap();
+        std::fs::write(
+            &runtime,
+            "@echo off\r\necho %*>>\"%~dp0calls.log\"\r\n\
+             if \"%1 %2\"==\"network inspect\" type \"%~dp0net.txt\"\r\nexit /b 0\r\n",
+        )
+        .unwrap();
+        let spec = SandboxSpec {
+            backend: Backend::Container,
+            container_runtime: runtime.to_string_lossy().into_owned(),
+            allow_net_hosts: vec!["example.com".into()],
+            ..Default::default()
+        };
+        let argv = vec!["true".to_string()];
+        let out = run(&spec, &argv, StdioMode::Capture, &AuditLogger::disabled()).await;
+        let calls = std::fs::read_to_string(dir.path().join("calls.log")).unwrap_or_default();
+        (out, calls)
+    }
+
+    #[tokio::test]
+    async fn allowed_hosts_go_through_the_proxy_on_an_internal_network() {
+        let (out, calls) = go("127.0.0.1 127.0.0.0/8").await;
+        let out = out.unwrap();
+        assert!(!calls.contains("bridge"), "{calls}");
+        assert!(calls.contains("network create --internal"), "{calls}");
+        assert!(calls.contains("HTTPS_PROXY=http://127.0.0.1:"), "{calls}");
+        assert!(calls.contains("network rm"), "{calls}");
+        assert!(
+            out.isolation
+                .iter()
+                .any(|l| l == "container:network=internal(proxy-only)"),
+            "{out:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn refuses_to_run_when_the_proxy_cannot_be_enforced() {
+        // TEST-NET-3: never an address of this host, as with Docker Desktop's VM.
+        let (out, calls) = go("203.0.113.1 203.0.113.0/24").await;
+        assert!(out.is_err(), "{out:?}");
+        assert!(!calls.contains("run --rm"), "{calls}");
+        assert!(calls.contains("network rm"), "{calls}");
+    }
+}
+
+/// Needs a real Docker engine; CI sets `OXCAGE_REQUIRE_DOCKER` so it cannot be skipped there.
+#[cfg(all(test, target_os = "linux"))]
+mod docker_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn docker_egress_is_limited_to_the_allowlist() {
+        let docker = std::process::Command::new("docker")
+            .arg("info")
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !docker {
+            assert!(
+                std::env::var("OXCAGE_REQUIRE_DOCKER").map_or(true, |v| v.is_empty()),
+                "docker is required here"
+            );
+            eprintln!("skipped: no docker engine");
+            return;
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf).await;
+                let _ = tokio::io::AsyncWriteExt::write_all(
+                    &mut s,
+                    b"HTTP/1.1 200 OK\r\ncontent-length: 8\r\nconnection: close\r\n\r\nproxy-ok",
+                )
+                .await;
+            }
+        });
+        let spec = SandboxSpec {
+            backend: Backend::Container,
+            container_image: "docker.io/library/busybox:stable".into(),
+            allow_net_hosts: vec!["127.0.0.1".into()],
+            ..Default::default()
+        };
+        let script = format!(
+            "wget -T 5 -q -O- http://127.0.0.1:{port}/; \
+             wget -T 5 -q -O- http://example.com/ && echo DENIED-HOST-REACHED; \
+             unset http_proxy HTTP_PROXY; \
+             wget -T 5 -q -O- http://1.1.1.1/ && echo DIRECT-REACHED; echo end"
+        );
+        let argv = vec!["sh".to_string(), "-c".to_string(), script];
+        let out = run(&spec, &argv, StdioMode::Capture, &AuditLogger::disabled())
+            .await
+            .unwrap();
+        assert!(out.stdout.contains("proxy-ok"), "{out:?}");
+        assert!(out.stdout.contains("end"), "{out:?}");
+        assert!(!out.stdout.contains("REACHED"), "{out:?}");
+        let left = std::process::Command::new("docker")
+            .args(["network", "ls", "-q", "--filter", "name=oxcage-"])
+            .output()
+            .unwrap();
+        assert!(left.stdout.is_empty(), "network left behind: {left:?}");
     }
 }

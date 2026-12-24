@@ -36,6 +36,7 @@ jobs:
       - name: test
         env:
           OXCAGE_REQUIRE_USERNS: ${{ matrix.os == 'ubuntu-latest' && '1' || '' }}
+          OXCAGE_REQUIRE_DOCKER: ${{ matrix.os == 'ubuntu-latest' && '1' || '' }}
         run: cargo test --workspace --locked
       - name: package listing
         if: matrix.os == 'ubuntu-latest'

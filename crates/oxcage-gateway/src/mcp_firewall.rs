@@ -9,6 +9,7 @@ use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
+use futures_util::StreamExt;
 use oxcage_core::config::{McpConfig, PolicyAction, ScanMode, glob_match};
 use oxcage_sandbox::{StdioMode, run};
 use serde_json::{Value, json};
@@ -374,8 +375,89 @@ fn scan_hit(st: &AppState, live: &crate::Live, place: &str, tool: &str, value: &
     true
 }
 
+/// Applies the policy to one upstream message: hides denied, changed or flagged tools in a
+/// `tools/list` result and advertises the sandbox tools; replaces a flagged `tools/call`
+/// result with an error when `mcp.scan` is `block`. Other messages stay as they are.
+fn inspect_reply(st: &AppState, method: &str, tool: &str, msg: &mut Value) {
+    if let Some(batch) = msg.as_array_mut() {
+        for m in batch {
+            inspect_reply(st, method, tool, m);
+        }
+        return;
+    }
+    if method == "tools/list" {
+        if let Some(tools) = msg
+            .pointer_mut("/result/tools")
+            .and_then(Value::as_array_mut)
+        {
+            filter_tools(st, tools);
+        }
+    } else if let Some(result) = msg.get("result") {
+        let live = st.live();
+        if scan_hit(st, &live, "tool_result", tool, result) && live.cfg.mcp.scan == ScanMode::Block
+        {
+            *msg = json!({"jsonrpc": "2.0", "id": msg["id"], "error": {
+                "code": -32005,
+                "message": format!("oxcage: result of '{tool}' withheld: possible prompt injection"),
+            }});
+        }
+    }
+}
+
+/// Runs `inspect_reply` on every event of an SSE reply, one event at a time so progress
+/// notifications still arrive live.
+struct McpSse {
+    st: Arc<AppState>,
+    method: String,
+    tool: String,
+    /// Unfinished event, with line endings normalised to `\n`.
+    buf: Vec<u8>,
+    after_cr: bool,
+}
+
+impl McpSse {
+    fn feed(&mut self, chunk: &[u8]) -> Bytes {
+        let mut out = Vec::new();
+        for &b in chunk {
+            // SSE lines end in CRLF, LF or CR; reading only one form would let a reply
+            // that the client understands slip past the policy.
+            let second_half = b == b'\n' && self.after_cr;
+            self.after_cr = b == b'\r';
+            if second_half {
+                continue;
+            }
+            self.buf.push(if b == b'\r' { b'\n' } else { b });
+            if self.buf.ends_with(b"\n\n") {
+                let event = std::mem::take(&mut self.buf);
+                out.extend_from_slice(&self.event(&event));
+            }
+        }
+        Bytes::from(out)
+    }
+
+    fn event(&self, event: &[u8]) -> Bytes {
+        let text = String::from_utf8_lossy(event);
+        let mut data: Vec<&str> = Vec::new();
+        let mut out = String::new();
+        for line in text.trim_start_matches('\u{feff}').lines() {
+            if let Some(d) = line.strip_prefix("data:") {
+                data.push(d);
+            } else if !line.is_empty() {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+        let Ok(mut msg) = serde_json::from_str::<Value>(&data.join("\n")) else {
+            return Bytes::copy_from_slice(event);
+        };
+        inspect_reply(&self.st, &self.method, &self.tool, &mut msg);
+        out.push_str(&format!("data: {msg}\n\n"));
+        Bytes::from(out)
+    }
+}
+
 async fn forward(
-    st: &AppState,
+    st: &Arc<AppState>,
     upstream: &str,
     headers: &HeaderMap,
     body: Bytes,
@@ -417,37 +499,46 @@ async fn forward(
             passthrough.insert(header::HeaderName::from_static(name), v.clone());
         }
     }
-    let is_json = passthrough
+    let content_type = passthrough
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|c| c.starts_with("application/json"));
+        .unwrap_or_default()
+        .to_ascii_lowercase();
 
-    // Hide denied tools from discovery and advertise the local sandbox tools.
-    // shortcut: an SSE-framed tools/list reply passes through unfiltered; calls are still enforced.
-    let body = if method == "tools/list" && is_json {
+    let inspected = method == "tools/list"
+        || (method == "tools/call" && st.live().cfg.mcp.scan != ScanMode::Off);
+    let body = if inspected && content_type.starts_with("application/json") {
         let bytes = resp.bytes().await.unwrap_or_default();
         match serde_json::from_slice::<Value>(&bytes) {
             Ok(mut v) => {
-                if let Some(tools) = v.pointer_mut("/result/tools").and_then(Value::as_array_mut) {
-                    filter_tools(st, tools);
-                }
+                inspect_reply(st, method, call_tool, &mut v);
                 Body::from(v.to_string())
             }
             Err(_) => Body::from(bytes),
         }
-    } else if method == "tools/call" && is_json && st.live().cfg.mcp.scan != ScanMode::Off {
-        let live = st.live();
-        let bytes = resp.bytes().await.unwrap_or_default();
-        let flagged = serde_json::from_slice::<Value>(&bytes)
-            .is_ok_and(|v| scan_hit(st, &live, "tool_result", call_tool, &v["result"]));
-        if flagged && live.cfg.mcp.scan == ScanMode::Block {
-            return rpc_error(
-                id.unwrap_or(Value::Null),
-                -32005,
-                &format!("oxcage: result of '{call_tool}' withheld: possible prompt injection"),
-            );
-        }
-        Body::from(bytes)
+    } else if inspected && content_type.starts_with("text/event-stream") {
+        let tap = McpSse {
+            st: st.clone(),
+            method: method.to_string(),
+            tool: call_tool.to_string(),
+            buf: Vec::new(),
+            after_cr: false,
+        };
+        let events = futures_util::stream::unfold(
+            Some((Box::pin(resp.bytes_stream()), tap)),
+            |state| async move {
+                let (mut up, mut tap) = state?;
+                match up.next().await {
+                    Some(Ok(chunk)) => Some((Ok(tap.feed(&chunk)), Some((up, tap)))),
+                    Some(Err(e)) => Some((Err(std::io::Error::other(e)), None)),
+                    None => {
+                        let rest = std::mem::take(&mut tap.buf);
+                        (!rest.is_empty()).then(|| (Ok(tap.event(&rest)), None))
+                    }
+                }
+            },
+        );
+        Body::from_stream(events)
     } else {
         Body::from_stream(resp.bytes_stream())
     };

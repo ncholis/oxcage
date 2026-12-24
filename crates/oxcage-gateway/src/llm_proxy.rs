@@ -455,6 +455,7 @@ async fn relay(resp: reqwest::Response, vault: Vault, done: Completion) -> Respo
                 rehydrate,
                 buf: Vec::new(),
                 pending: HashMap::new(),
+                last_delta: HashMap::new(),
                 usage: None,
             },
         ))
@@ -508,8 +509,10 @@ struct SseTap {
     vault: Vault,
     rehydrate: bool,
     buf: Vec<u8>,
-    /// Per-choice text held back because it may end in a partial placeholder.
-    pending: HashMap<u64, String>,
+    /// Text held back per stream channel because it may end in a partial placeholder.
+    pending: HashMap<String, String>,
+    /// Last typed delta event of a channel with held-back text, and where its text lives.
+    last_delta: HashMap<String, (Value, &'static str)>,
     usage: Option<(u64, u64)>,
 }
 
@@ -532,11 +535,19 @@ fn event_end(buf: &[u8]) -> Option<usize> {
 
 /// Start of a trailing fragment that could grow into `[[OXC_..]]`.
 fn holdback_start(s: &str) -> usize {
-    if let Some(i) = s.rfind("[[")
-        && !s[i..].contains("]]")
-        && s.len() - i < 64
-    {
-        return i;
+    if let Some(i) = s.rfind("[[") {
+        let tail = &s[i..];
+        let partial = match tail.strip_prefix("[[OXC_") {
+            Some(name) => name
+                .strip_suffix(']')
+                .unwrap_or(name)
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_'),
+            None => "[[OXC_".starts_with(tail),
+        };
+        if partial {
+            return i;
+        }
     }
     if s.ends_with('[') {
         s.len() - 1
@@ -585,7 +596,12 @@ impl SseTap {
                     self.usage = Some(self.usage.map_or(u, |(i, o)| (u.0.max(i), u.1.max(o))));
                 }
                 if self.rehydrate {
-                    self.hold_back(&mut v);
+                    self.hold_back_chat(&mut v);
+                    if let Some(mut held) = self.hold_back_typed(&mut v) {
+                        self.vault.rehydrate_json(&mut held);
+                        let ty = held["type"].as_str().unwrap_or_default();
+                        out.insert_str(0, &format!("event: {ty}\ndata: {held}\n\n"));
+                    }
                     self.vault.rehydrate_json(&mut v);
                     out.push_str("data: ");
                     out.push_str(&v.to_string());
@@ -600,38 +616,115 @@ impl SseTap {
         out.into_bytes()
     }
 
-    /// Chat-completions deltas split placeholders across events; keep a
-    /// possible partial placeholder until the next delta completes it.
-    // shortcut: /v1/responses deltas are rehydrated per event only; a placeholder
-    // split across `response.output_text.delta` events reaches the client as-is.
-    fn hold_back(&mut self, v: &mut Value) {
+    /// Appends `text` to what channel `key` held back and leaves in `text` the part that
+    /// is safe to send now: everything when `last`, else up to a possible partial placeholder.
+    fn hold(&mut self, key: &str, text: &mut String, last: bool) {
+        let held = self.pending.entry(key.to_owned()).or_default();
+        held.push_str(text);
+        let cut = if last {
+            held.len()
+        } else {
+            holdback_start(held)
+        };
+        *text = held.drain(..cut).collect();
+    }
+
+    fn take_held(&mut self, key: &str) -> Option<String> {
+        self.pending.remove(key).filter(|s| !s.is_empty())
+    }
+
+    /// Chat-completions deltas split placeholders across events; keep a possible partial
+    /// placeholder until the next delta, or the finishing chunk, completes it.
+    fn hold_back_chat(&mut self, v: &mut Value) {
         let Some(choices) = v.get_mut("choices").and_then(Value::as_array_mut) else {
             return;
         };
         for c in choices {
             let idx = c["index"].as_u64().unwrap_or(0);
             let finished = !c["finish_reason"].is_null();
-            let piece = c
-                .pointer("/delta/content")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            let pending = self.pending.entry(idx).or_default();
-            if piece.is_none() && (!finished || pending.is_empty()) {
-                continue;
+            if finished && !c["delta"].is_object() {
+                c["delta"] = json!({});
             }
-            pending.push_str(piece.as_deref().unwrap_or(""));
-            let cut = if finished {
-                pending.len()
-            } else {
-                holdback_start(pending)
+            let Some(delta) = c.get_mut("delta").and_then(Value::as_object_mut) else {
+                continue;
             };
-            let emit: String = pending.drain(..cut).collect();
-            if let Some(delta) = c.get_mut("delta").and_then(Value::as_object_mut) {
-                delta.insert("content".into(), Value::String(emit));
-            } else {
-                c["delta"] = json!({ "content": emit });
+            for field in ["content", "reasoning_content", "refusal"] {
+                let key = format!("{idx}/{field}");
+                if let Some(Value::String(s)) = delta.get_mut(field) {
+                    self.hold(&key, s, finished);
+                } else if finished && let Some(rest) = self.take_held(&key) {
+                    delta.insert(field.into(), Value::String(rest));
+                }
+            }
+            let tool_prefix = format!("{idx}/tool/");
+            let calls = delta.get_mut("tool_calls").and_then(Value::as_array_mut);
+            for t in calls.into_iter().flatten() {
+                let key = format!("{tool_prefix}{}", t["index"].as_u64().unwrap_or(0));
+                if let Some(Value::String(s)) = t.pointer_mut("/function/arguments") {
+                    self.hold(&key, s, finished);
+                }
+            }
+            if finished {
+                let mut rest = Vec::new();
+                self.pending.retain(|k, text| {
+                    let Some(i) = k.strip_prefix(&tool_prefix) else {
+                        return true;
+                    };
+                    if !text.is_empty() {
+                        let i: u64 = i.parse().unwrap_or(0);
+                        rest.push(json!({"index": i, "function": {"arguments": text}}));
+                    }
+                    false
+                });
+                if !rest.is_empty() {
+                    let calls = delta.entry("tool_calls").or_insert_with(|| json!([]));
+                    if let Some(calls) = calls.as_array_mut() {
+                        calls.extend(rest);
+                    }
+                }
             }
         }
+    }
+
+    /// The same for typed events: Anthropic `content_block_*` and OpenAI `response.*`. The
+    /// event that closes a block has no text field, so text still held back is returned as
+    /// one more delta event to send before it.
+    fn hold_back_typed(&mut self, v: &mut Value) -> Option<Value> {
+        let ty = v["type"].as_str()?.to_owned();
+        let block = format!("block/{}", v["index"]);
+        let part = |name: &str, v: &Value| {
+            format!(
+                "{name}/{}/{}/{}",
+                v["output_index"], v["content_index"], v["summary_index"]
+            )
+        };
+        let (key, field) = if ty == "content_block_delta" {
+            let field = match v["delta"]["type"].as_str()? {
+                "text_delta" => "/delta/text",
+                "input_json_delta" => "/delta/partial_json",
+                "thinking_delta" => "/delta/thinking",
+                _ => return None,
+            };
+            (block, field)
+        } else if let Some(name) = ty.strip_suffix(".delta") {
+            (part(name, v), "/delta")
+        } else {
+            let key = match ty.strip_suffix(".done") {
+                Some(name) => part(name, v),
+                None if ty == "content_block_stop" => block,
+                None => return None,
+            };
+            let (mut event, field) = self.last_delta.remove(&key)?;
+            *event.pointer_mut(field)? = Value::String(self.take_held(&key)?);
+            return Some(event);
+        };
+        if let Some(Value::String(s)) = v.pointer_mut(field) {
+            self.hold(&key, s, false);
+            if self.pending.get(&key).is_some_and(|p| !p.is_empty()) {
+                self.last_delta.insert(key, (v.clone(), field));
+            }
+        }
+        None
     }
 }
 
@@ -665,6 +758,9 @@ mod tests {
         assert_eq!(holdback_start("mail [[OXC_EM"), 5);
         assert_eq!(holdback_start("mail [[OXC_EMAIL_1]] ok"), 23);
         assert_eq!(holdback_start("mail ["), 5);
+        assert_eq!(holdback_start("mail [[OXC_EMAIL_1]"), 5);
+        // Nested JSON arrays are not placeholders.
+        assert_eq!(holdback_start("[[\"a\"]"), 6);
     }
 
     #[test]
