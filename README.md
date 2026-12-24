@@ -80,7 +80,7 @@ cosign verify-blob --bundle oxcage-x86_64-unknown-linux-gnu.tar.gz.sigstore.json
   oxcage-x86_64-unknown-linux-gnu.tar.gz
 ```
 
-Archives and `.sha256` files for every target are on [GitHub Releases](https://github.com/oxcorp-id/oxcage/releases). Pin a version with `OXCAGE_VERSION=v0.2.1` for either installer.
+Archives and `.sha256` files for every target are on [GitHub Releases](https://github.com/oxcorp-id/oxcage/releases). Pin a version with `OXCAGE_VERSION=v0.2.2` for either installer.
 
 ## Quickstart
 

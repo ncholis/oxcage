@@ -38,7 +38,7 @@ members = ["crates/*"]
 default-members = [".", "crates/*"]
 
 [workspace.package]
-version = "0.2.1"
+version = "0.2.2"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
@@ -47,9 +47,9 @@ repository = "https://github.com/oxcorp-id/oxcage"
 homepage = "https://github.com/oxcorp-id/oxcage#readme"
 
 [workspace.dependencies]
-oxcage-core = { path = "crates/oxcage-core", version = "0.2.1" }
-oxcage-gateway = { path = "crates/oxcage-gateway", version = "0.2.1" }
-oxcage-sandbox = { path = "crates/oxcage-sandbox", version = "0.2.1" }
+oxcage-core = { path = "crates/oxcage-core", version = "0.2.2" }
+oxcage-gateway = { path = "crates/oxcage-gateway", version = "0.2.2" }
+oxcage-sandbox = { path = "crates/oxcage-sandbox", version = "0.2.2" }
 anyhow = "1"
 axum = "0.8"
 bytes = "1"
